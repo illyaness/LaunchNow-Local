@@ -16,9 +16,9 @@ struct SettingsView: View {
         let content = settingsContent
         VStack {
             HStack(alignment: .firstTextBaseline) {
-                Text("LaunchNow Local")
+                Text(InterfaceText.displayName)
                     .font(.title)
-                Text("v\(getVersion())")
+                Text(String(format: NSLocalizedString("VersionLabel", value: "Version %@", comment: ""), getVersion()))
                     .font(.footnote)
                 Spacer()
                 Button {
@@ -178,7 +178,8 @@ struct SettingsView: View {
                         ScrollView {
                             ForEach(Array(appStore.defaultSearchPaths.enumerated()), id: \.offset) { idx, path in
                                 HStack {
-                                    Text(path)
+                                    Text(InterfaceText.folderLabel(path))
+                                        .help(path)
                                         .font(.footnote)
                                         .textSelection(.enabled)
                                         .lineLimit(1)
@@ -198,7 +199,8 @@ struct SettingsView: View {
                             }
                             ForEach(Array(appStore.customSearchPaths.enumerated()), id: \.offset) { idx, path in
                                 HStack {
-                                    Text(path)
+                                    Text(InterfaceText.folderLabel(path))
+                                        .help(path)
                                         .font(.footnote)
                                         .textSelection(.enabled)
                                         .lineLimit(1)
@@ -261,7 +263,8 @@ struct SettingsView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(app.name)
                                             .font(.body)
-                                        Text(app.url.path)
+                                        Text(InterfaceText.folderLabel(app.url.deletingLastPathComponent().path))
+                                            .help(app.url.path)
                                             .font(.footnote)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
@@ -290,7 +293,7 @@ struct SettingsView: View {
             .sheet(isPresented: $showAddHiddenApps) {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text(NSLocalizedString("AddHiddenApps", comment: "Add hidden apps"))
+                        Text(NSLocalizedString("AddHiddenApps", value: "Choose apps to hide", comment: "Add hidden apps"))
                             .font(.title)
                         Spacer()
                         .buttonStyle(.plain)
@@ -322,7 +325,8 @@ struct SettingsView: View {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(app.name)
                                                 .font(.body)
-                                            Text(app.url.path)
+                                            Text(InterfaceText.folderLabel(app.url.deletingLastPathComponent().path))
+                                                .help(app.url.path)
                                                 .font(.footnote)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
@@ -499,7 +503,7 @@ struct SettingsView: View {
     // MARK: - Layout snapshots
     private func showTransferError(_ text: String) {
         let alert = NSAlert()
-        alert.messageText = "LaunchNow Local"
+        alert.messageText = InterfaceText.displayName
         alert.informativeText = text
         alert.runModal()
     }
@@ -531,12 +535,12 @@ struct SettingsView: View {
             let source = try LayoutStorage.directory().appendingPathComponent("Data.store")
             let formatter = DateFormatter()
             formatter.dateFormat = "yyyyMMdd_HHmmss_SSS"
-            let output = parent.appendingPathComponent("LaunchNow_Export_" + formatter.string(from: Date()), isDirectory: true)
+            let output = parent.appendingPathComponent(NSLocalizedString("BackupPrefix", value: "LaunchNow_Export", comment: "") + "_" + formatter.string(from: Date()), isDirectory: true)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
             try LayoutStorage.backupStore(from: source, to: output.appendingPathComponent("Data.store"))
             NSWorkspace.shared.activateFileViewerSelecting([output])
         } catch {
-            showTransferError(error.localizedDescription)
+            showTransferError(NSLocalizedString("LayoutExportFailed", value: "Cannot export the layout.", comment: "") + "\n" + InterfaceText.errorDetail(error))
         }
     }
 
@@ -559,7 +563,7 @@ struct SettingsView: View {
                 showTransferError(appStore.layoutError ?? NSLocalizedString("LayoutInvalid", value: "Invalid layout.", comment: ""))
             }
         } catch {
-            showTransferError(error.localizedDescription)
+            showTransferError(NSLocalizedString("LayoutImportFailed", value: "Import failed. Your layout is unchanged.", comment: "") + "\n" + InterfaceText.errorDetail(error))
         }
     }
 }

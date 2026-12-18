@@ -808,12 +808,12 @@ final class AppStore: ObservableObject {
         var appIndex: [String: String] = [:]
         appIndex.reserveCapacity(apps.count + folders.reduce(0) { $0 + $1.apps.count })
         for app in apps {
-            appIndex[app.url.path] = app.name.lowercased()
+            appIndex[app.url.path] = app.searchableNames
         }
         for folder in folders {
             for app in folder.apps {
                 if appIndex[app.url.path] == nil {
-                    appIndex[app.url.path] = app.name.lowercased()
+                    appIndex[app.url.path] = app.searchableNames
                 }
             }
         }
@@ -1246,7 +1246,8 @@ final class AppStore: ObservableObject {
     }
 
     private func reportLayoutError(_ operation: String, _ error: Error) {
-        let message = operation + "\n" + error.localizedDescription
+        let detail = error is LayoutFailure ? error.localizedDescription : InterfaceText.errorDetail(error)
+        let message = operation + "\n" + detail
         if layoutError != message { layoutError = message }
     }
 

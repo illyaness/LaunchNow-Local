@@ -73,3 +73,11 @@
 
 "Gesture" = "4-Finger Trackpad Gesture";
 "MaterialOpacity" = "Material opacity";
+
+"AddHiddenApps" = "Choose apps to hide";
+"ProjectLink" = "View source code";
+"MotionGuide" = "Open More to adjust animation speed and the delay before icons shift.";
+"VersionLabel" = "Version %@";
+"BackupPrefix" = "LaunchNow_Export";
+"LayoutExportFailed" = "Cannot export the layout.";
+"LayoutImportFailed" = "Import failed. Your layout is unchanged.";

@@ -4,11 +4,13 @@ Run `./Tests/run.sh` from the project root on macOS. It builds the production la
 
 The store tests also exercise a disposable read-only SQLite database. The three expected SwiftData write failures demonstrate rollback and retry behavior. Storage tests check WAL recovery, snapshot integrity, independent preferences and refusal to replace existing data.
 
+The localization tests use disposable bundles to check Chinese app names, regional language selection, localized error messages, name search and every literal interface key.
+
 ## Apple silicon preview
 
 Run `./Tests/build-preview.sh` from the project root to create the preview app and DMG in `dist`, or pass a new directory as the first argument. This build is for the Swift 6.1 command line tools and macOS 15.5 SDK. It uses the system SwiftData runtime, AppKit glass views where available and the repository's PNG icon. The full Xcode target continues to use its own SDK, macros and assets.
 
-Quit the previous preview before opening `LaunchNow Local Preview.app`. The previews share a temporary layout and a bundle ID separate from the installed app. For manual QA, launch the preview with the optional `--verify-drag` argument to direct changes to a second temporary store. Both modes leave the installed app's store alone. The package is locally signed for testing and has no Apple notarization.
+Quit the previous preview before opening `启动台预览版.app`. The previews share a temporary layout and a bundle ID separate from the installed app. For manual QA, launch the preview with the optional `--verify-drag` argument to direct changes to a second temporary store. Both modes leave the installed app's store alone. The package is locally signed for testing and has no Apple notarization.
 
 ## Motion and placement
 

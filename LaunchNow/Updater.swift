@@ -26,7 +26,7 @@ class Updater: ObservableObject {
                   let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) else {
                 let unpublished = (response as? HTTPURLResponse)?.statusCode == 404
                 DispatchQueue.main.async {
-                    self.alertTitle = "LaunchNow Local"
+                    self.alertTitle = InterfaceText.displayName
                     self.alertMessage = unpublished
                         ? NSLocalizedString("NoLocalRelease", value: "No releases are published for this fork yet.", comment: "")
                         : NSLocalizedString("UpdateUnavailable", value: "Cannot check for updates. Try again later.", comment: "")
@@ -41,12 +41,12 @@ class Updater: ObservableObject {
             DispatchQueue.main.async {
                 if self.isVersion(release.tag_name, greaterThan: currentVersion) {
                     // 有新版本
-                    self.alertTitle = NSLocalizedString("FoundNewVersion", comment: "Found New Version: ") + "\(release.tag_name)"
+                    self.alertTitle = NSLocalizedString("FoundNewVersion", comment: "Found New Version: ") + (InterfaceText.isSimplifiedChinese ? String(release.tag_name.drop(while: { $0 == "v" })) : release.tag_name)
                     self.alertMessage = NSLocalizedString("GoToGithub", comment: "Go to Github to download the latest version")
                     self.alertURL = URL(string: release.html_url)
                 } else {
                     // 已是最新版
-                    self.alertTitle = NSLocalizedString("AlreadyLatest", comment: "Already the latest version: ") + "v\(currentVersion)"
+                    self.alertTitle = NSLocalizedString("AlreadyLatest", comment: "Already the latest version: ") + (InterfaceText.isSimplifiedChinese ? currentVersion : "v\(currentVersion)")
                     self.alertMessage = NSLocalizedString("Enjoy", comment: "Enjoy")
                     self.alertURL = nil
                 }

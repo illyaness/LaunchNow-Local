@@ -16,7 +16,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "0D1B0B3F2E4CDE460083EEF9"
-               BuildableName = "LaunchNow Local.app"
+               BuildableName = "启动台.app"
                BlueprintName = "LaunchNow"
                ReferencedContainer = "container:LaunchNow.xcodeproj">
             </BuildableReference>
@@ -46,7 +46,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "0D1B0B3F2E4CDE460083EEF9"
-            BuildableName = "LaunchNow Local.app"
+            BuildableName = "启动台.app"
             BlueprintName = "LaunchNow"
             ReferencedContainer = "container:LaunchNow.xcodeproj">
          </BuildableReference>
@@ -63,7 +63,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "0D1B0B3F2E4CDE460083EEF9"
-            BuildableName = "LaunchNow Local.app"
+            BuildableName = "启动台.app"
             BlueprintName = "LaunchNow"
             ReferencedContainer = "container:LaunchNow.xcodeproj">
          </BuildableReference>

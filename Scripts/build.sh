@@ -4,14 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 output=${1:-"$PWD/dist"}
 mkdir -p "$output"
-name='LaunchNow Local'
+name='启动台'
 bundle_id='io.github.illyaness.LaunchNowLocal'
-version='1.9.3'
+version='1.9.4'
 if [[ ${2:-} == --preview ]]; then
-    name='LaunchNow Local Preview'
+    name='启动台预览版'
     bundle_id='Kevin.LaunchNow.DragTest'
 fi
-archive="$output/${name// /-}-$version-arm64.dmg"
+archive="$output/$name.dmg"
 if [[ -e "$output/$name.app" || -e "$archive" ]]; then
     echo "Output already exists. Choose an empty directory." >&2
     exit 1
@@ -46,7 +46,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
-    <key>CFBundleVersion</key><string>20261218</string>
+    <key>CFBundleVersion</key><string>20261219</string>
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>LSUIElement</key><true/>
     <key>NSHighResolutionCapable</key><true/>
@@ -57,7 +57,7 @@ PLIST
 plutil -lint "$app/Contents/Info.plist"
 for folder in *.lproj; do
     mkdir -p "$resources/$folder"
-    cp "$folder/Localizable.strings" "$resources/$folder/"
+    cp "$folder"/*.strings "$resources/$folder/"
 done
 cp LICENSE NOTICE.md "$resources/"
 if [[ -n "${PREBUILT_ICON:-}" ]]; then
@@ -79,8 +79,8 @@ codesign --sign - --timestamp=none "$app"
 codesign --verify --deep --strict "$app"
 mkdir "$work/image"
 ditto "$app" "$work/image/$name.app"
-ln -s /Applications "$work/image/Applications"
-hdiutil create -quiet -fs HFS+ -format UDZO -volname "$name $version" -srcfolder "$work/image" "$archive"
+ln -s /Applications "$work/image/应用程序"
+hdiutil create -quiet -fs HFS+ -format UDZO -volname "$name" -srcfolder "$work/image" "$archive"
 hdiutil verify -quiet "$archive"
 ditto "$app" "$output/$name.app"
 codesign --verify --deep --strict "$output/$name.app"

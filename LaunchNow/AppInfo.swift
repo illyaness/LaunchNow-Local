@@ -9,6 +9,11 @@ struct AppInfo: Identifiable, Equatable, Hashable {
     // 使用应用路径作为稳定唯一标识
     var id: String { url.path }
 
+    // Keep the filename searchable when the display name switches languages.
+    var searchableNames: String {
+        (name + "\n" + url.deletingPathExtension().lastPathComponent).lowercased()
+    }
+
     static func == (lhs: AppInfo, rhs: AppInfo) -> Bool {
         lhs.id == rhs.id
     }

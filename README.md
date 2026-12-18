@@ -1,11 +1,13 @@
-# LaunchNow Local 1.9.3
+# 启动台 1.9.4
 
 这是 [AndreaKevinGuo/LaunchNow](https://github.com/AndreaKevinGuo/LaunchNow) 的独立维护分支。感谢原作者和所有贡献者。此次修改基于上游提交 [747f264](https://github.com/AndreaKevinGuo/LaunchNow/commit/747f26440249cd46e05e6711f483a3fde2b78db0)。修改记录见 [NOTICE.md](NOTICE.md)。
 
 ## 安装和运行
 
-在 Apple 芯片的 Mac 上使用，独立构建的最低系统版本为 macOS 15。打开本地构建生成的 DMG，把 `LaunchNow Local.app` 拖到“应用程序”，再从那里打开。也可以直接使用构建目录中的 App。运行时不依赖源码或开发工具。构建使用本地临时签名，未经 Apple 公证。
+在 Apple 芯片的 Mac 上使用，独立构建的最低系统版本为 macOS 15。打开“启动台.dmg”，把“启动台”拖到“应用程序”，再从那里打开。也可以直接使用构建目录中的 App。运行时不依赖源码或开发工具。构建使用本地临时签名，未经 Apple 公证。
 
+- 从 1.9.3 升级时，请先退出旧版，再打开新版。两个版本使用同一份布局和设置，请勿同时运行。应用程序文件夹中的旧版不会被自动覆盖。
+- 简体中文界面会显示应用提供的本地化名称。仍可用原文件名搜索。没有中文名的品牌、用户自定义文件夹名和磁盘路径会保留原样。
 - 在两个图标的间隙松开以插入。拖到图标中心，看到缩略图预览后松开以创建或加入文件夹。
 - 在“…”设置中可分别调节拖动动画速度（0.5× 至 2×）和图标让位延迟（0.2 至 2 秒）。默认值是 1× 和 1 秒。
 - 跨页拖动按槽位保存。预览和落点都基于本次拖动开始时的布局。扫描与恢复时按应用路径去重，并保留空槽。
@@ -27,21 +29,21 @@
 ./Scripts/build.sh
 ```
 
-产物是 `dist/LaunchNow Local.app` 和 `dist/LaunchNow-Local-1.9.3-arm64.dmg`。再次构建时可以指定新的输出目录，如 `./Scripts/build.sh ./dist/next`。完整 Xcode 工程和独立构建共用布局逻辑，独立构建使用仓库内的 SwiftData 模型展开脚本和兼容视图。测试细节见 [Tests/README.md](Tests/README.md)。
+产物是 `dist/启动台.app` 和 `dist/启动台.dmg`。再次构建时可以指定新的输出目录，如 `./Scripts/build.sh ./dist/next`。完整 Xcode 工程和独立构建共用布局逻辑，独立构建使用仓库内的 SwiftData 模型展开脚本和兼容视图。测试细节见 [Tests/README.md](Tests/README.md)。
 
-### 🙏 Acknowledgments
+## 致谢
 
-Special thanks to all contributors who helped make LaunchNow better:
+感谢原作者和参与项目的所有贡献者。
 
-- Code improvement and optimization by @dizzycoder1112
-- Dutch translation by @OABsoftware
-- Russian translation by @Leoxoo
-- Bulgarian translation by Трифон Иванов
-- Japanese translation by @endianoia
-- Korean translation by @D-KoLee
-- Italian & Turkish translations by @wd006
-- Vietnamese translation by @ornithobiograph
+- 代码改进与优化由 @dizzycoder1112 完成
+- 荷兰语翻译由 @OABsoftware 完成
+- 俄语翻译由 @Leoxoo 完成
+- 保加利亚语翻译由 Трифон Иванов 完成
+- 日语翻译由 @endianoia 完成
+- 韩语翻译由 @D-KoLee 完成
+- 意大利语和土耳其语翻译由 @wd006 完成
+- 越南语翻译由 @ornithobiograph 完成
 
-### 📄 License
+## 许可证
 
-See the [LICENSE](LICENSE) file for details.
+本项目沿用 [GNU 通用公共许可证第三版](LICENSE)。

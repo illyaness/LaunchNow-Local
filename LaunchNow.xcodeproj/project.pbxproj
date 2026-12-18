@@ -7,11 +7,14 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		6FC30FE34B2F40DCA2F1A101 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 6FC30FE34B2F40DCA2F1A102 /* InfoPlist.strings */; };
 		0DB258FF2E8E1DB800A00A0D /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = 0DB258FE2E8E1DB800A00A0D /* Localizable.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		0D1B0B402E4CDE460083EEF9 /* LaunchNow.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "LaunchNow Local.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		6FC30FE34B2F40DCA2F1A103 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		6FC30FE34B2F40DCA2F1A104 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		0D1B0B402E4CDE460083EEF9 /* LaunchNow.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "启动台.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		0D4D711E2EADCBF100535139 /* nl */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = nl; path = nl.lproj/Localizable.strings; sourceTree = "<group>"; };
 		0D4D711F2EADCBF400535139 /* pt-BR */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "pt-BR"; path = "pt-BR.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		0D4D71202EADCBF800535139 /* pt-PT */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "pt-PT"; path = "pt-PT.lproj/Localizable.strings"; sourceTree = "<group>"; };
@@ -52,6 +55,7 @@
 			isa = PBXGroup;
 			children = (
 				0DB258FE2E8E1DB800A00A0D /* Localizable.strings */,
+				6FC30FE34B2F40DCA2F1A102 /* InfoPlist.strings */,
 				0D1B0B422E4CDE460083EEF9 /* LaunchNow */,
 				0D1B0B412E4CDE460083EEF9 /* Products */,
 			);
@@ -145,6 +149,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				0DB258FF2E8E1DB800A00A0D /* Localizable.strings in Resources */,
+				6FC30FE34B2F40DCA2F1A101 /* InfoPlist.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -161,6 +166,15 @@
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXVariantGroup section */
+		6FC30FE34B2F40DCA2F1A102 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				6FC30FE34B2F40DCA2F1A103 /* zh-Hans */,
+				6FC30FE34B2F40DCA2F1A104 /* en */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
 		0DB258FE2E8E1DB800A00A0D /* Localizable.strings */ = {
 			isa = PBXVariantGroup;
 			children = (
@@ -321,14 +335,14 @@
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 20261218;
+				CURRENT_PROJECT_VERSION = 20261219;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "LaunchNow Local";
+				INFOPLIST_KEY_CFBundleDisplayName = "启动台";
 				INFOPLIST_KEY_LSApplicationCategoryType = "";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -336,10 +350,10 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.9.3;
+				MARKETING_VERSION = 1.9.4;
 				PRODUCT_BUNDLE_IDENTIFIER = io.github.illyaness.LaunchNowLocal;
 				PRODUCT_MODULE_NAME = LaunchNow;
-				PRODUCT_NAME = "LaunchNow Local";
+				PRODUCT_NAME = "启动台";
 				REGISTER_APP_GROUPS = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;
@@ -360,14 +374,14 @@
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";
 				CODE_SIGN_STYLE = Manual;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 20261218;
+				CURRENT_PROJECT_VERSION = 20261219;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_KEY_CFBundleDisplayName = "LaunchNow Local";
+				INFOPLIST_KEY_CFBundleDisplayName = "启动台";
 				INFOPLIST_KEY_LSApplicationCategoryType = "";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -375,10 +389,10 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.9.3;
+				MARKETING_VERSION = 1.9.4;
 				PRODUCT_BUNDLE_IDENTIFIER = io.github.illyaness.LaunchNowLocal;
 				PRODUCT_MODULE_NAME = LaunchNow;
-				PRODUCT_NAME = "LaunchNow Local";
+				PRODUCT_NAME = "启动台";
 				REGISTER_APP_GROUPS = YES;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_APPROACHABLE_CONCURRENCY = YES;

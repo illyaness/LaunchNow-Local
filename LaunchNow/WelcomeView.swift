@@ -15,7 +15,7 @@ struct WelcomeView: View {
 
     var body: some View {
         VStack {
-            VStack(alignment: .leading) {
+            VStack(alignment: .leading, spacing: 10) {
                 Text(NSLocalizedString("Welcome", comment: "Welcome"))
                     .font(.largeTitle)
                     .padding()
@@ -24,11 +24,16 @@ struct WelcomeView: View {
                 Text(NSLocalizedString("Hover", comment: "hover"))
                 Text(NSLocalizedString("RunOnBackground", comment: "RunOnBackGround"))
                 Text(NSLocalizedString("Keyboard", comment: "Keyboard"))
-                Text("https://github.com/illyaness/LaunchNow-Local")
-                    .padding()
+                if InterfaceText.isSimplifiedChinese {
+                    Text(NSLocalizedString("MotionGuide", comment: ""))
+                }
+                Link(NSLocalizedString("ProjectLink", value: "View source code", comment: ""),
+                     destination: URL(string: "https://github.com/illyaness/LaunchNow-Local")!)
             }
+            .frame(width: 410, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
             .padding()
-            
+
             Button {
                 appStore.showWelcomeSheet = false
             } label: {

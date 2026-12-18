@@ -108,7 +108,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let alert = NSAlert()
             alert.alertStyle = .critical
             alert.messageText = NSLocalizedString("LayoutOpenFailed", value: "Cannot open the LaunchNow Local layout.", comment: "")
-            alert.informativeText = error.localizedDescription
+            alert.informativeText = (error as NSError).domain == "LaunchNowLocal"
+                ? error.localizedDescription : InterfaceText.errorDetail(error)
             alert.runModal()
             NSApp.terminate(nil)
             return
@@ -120,7 +121,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self, let message, self.appStore.layoutError == message,
                       !self.appStore.isSetting else { return }
                 let alert = NSAlert()
-                alert.messageText = "LaunchNow Local"
+                alert.messageText = InterfaceText.displayName
                 alert.informativeText = message
                 alert.runModal()
             }

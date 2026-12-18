@@ -1,165 +1,59 @@
 import Foundation
 
 public func localizedAppName(for bundleURL: URL) -> String {
-    guard let bundle = Bundle(url: bundleURL) else {
-        return bundleURL.deletingPathExtension().lastPathComponent
-    }
+    localizedAppName(for: bundleURL, preferredLanguages: Locale.preferredLanguages)
+}
 
-    // 0) Apply special-case overrides first
-    if let special = specialCaseNameIfAny(for: bundle) {
-        return special
-    }
+func localizedAppName(for bundleURL: URL, preferredLanguages: [String]) -> String {
+    let filename = bundleURL.deletingPathExtension().lastPathComponent
+    guard let bundle = Bundle(url: bundleURL) else { return filename }
+    if let special = specialCaseNameIfAny(for: bundle) { return special }
 
-    let languagesToTry = preferredLanguageOrder(for: bundle)
-
-    // 1) Read InfoPlist.strings in the best matching .lproj folder
-    for lang in languagesToTry {
-        if let strings = readInfoPlistStrings(in: bundle, for: lang) {
-            if let name = strings["CFBundleDisplayName"] ?? strings["CFBundleName"], !name.isEmpty {
-                return name
-            }
+    // Let Foundation match regions and scripts (e.g. zh-CN → zh-Hans, zh-TW → zh-Hant).
+    // A localization may contain UI resources but no app name. In that case try
+    // the next preferred language without assuming that English is always second.
+    let available = bundle.localizations
+    let preferences = preferredLanguages + [bundle.developmentLocalization, "en"].compactMap { $0 }
+    var tried = Set<String>()
+    for start in preferences.indices {
+        let matches = Bundle.preferredLocalizations(from: available, forPreferences: Array(preferences[start...]))
+        for language in matches where tried.insert(language).inserted {
+            guard let url = bundle.url(forResource: "InfoPlist", withExtension: "strings",
+                                       subdirectory: nil, localization: language),
+                  let data = try? Data(contentsOf: url),
+                  let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            else { continue }
+            if let name = displayName(in: values) { return name }
         }
     }
 
-    // 2) Use Bundle.localizedInfoDictionary from the target bundle
-    if let localizedDict = bundle.localizedInfoDictionary {
-        if let name = localizedDict["CFBundleDisplayName"] as? String ?? localizedDict["CFBundleName"] as? String,
-           !name.isEmpty {
+    if let name = displayName(in: bundle.localizedInfoDictionary) ?? displayName(in: bundle.infoDictionary) {
+        return name
+    }
+    if let name = try? bundleURL.resourceValues(forKeys: [.localizedNameKey]).localizedName, !name.isEmpty {
+        return name
+    }
+    let filesystemName = FileManager.default.displayName(atPath: bundleURL.path)
+    return filesystemName.isEmpty ? filename : filesystemName
+}
+
+private func displayName(in info: [String: Any]?) -> String? {
+    for key in ["CFBundleDisplayName", "CFBundleName"] {
+        if let name = info?[key] as? String, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return name
         }
     }
-
-    // 3) Use Bundle.infoDictionary values
-    if let infoDict = bundle.infoDictionary {
-        if let name = infoDict["CFBundleDisplayName"] as? String ?? infoDict["CFBundleName"] as? String,
-           !name.isEmpty {
-            return name
-        }
-    }
-
-    // 3.5) Use URLResourceValues.localizedName
-    if let values = try? bundleURL.resourceValues(forKeys: [.localizedNameKey]),
-       let localized = values.localizedName, !localized.isEmpty {
-        return localized
-    }
-
-    // 4) Use FileManager's displayName(atPath:) and apply special-case mapping for well-known Apple apps
-    let path = bundleURL.path
-    let fsName = FileManager.default.displayName(atPath: path)
-    if !fsName.isEmpty {
-        // Apply special-case overrides when needed
-        return specialCaseLocalizedName(for: bundle, fallback: fsName)
-    }
-
-    // 4.5) Apply special-case mapping before the ultimate fallback
-    let finalFallback = specialCaseLocalizedName(for: bundle, fallback: bundleURL.deletingPathExtension().lastPathComponent)
-    return finalFallback
-}
-
-private func preferredLanguageOrder(for bundle: Bundle) -> [String] {
-    // Normalize language ID (e.g. zh-Hans, zh-Hant) and primary codes
-    func normalizedLanguageIDs(_ ids: [String]) -> [String] {
-        ids.compactMap { id in
-            let normalized = Locale(identifier: id).language.languageCode?.identifier ?? id
-            return normalized
-        }
-    }
-
-    var result = [String]()
-    let preferred = Locale.preferredLanguages
-    let available = bundle.localizations.map { $0.lowercased() }
-    let devLoc = bundle.developmentLocalization?.lowercased()
-
-    // Set to preserve order and uniqueness
-    var seen = Set<String>()
-
-    func addIfValid(_ lang: String) {
-        let lower = lang.lowercased()
-        if !lower.isEmpty && !seen.contains(lower) {
-            seen.insert(lower)
-            result.append(lower)
-        }
-    }
-
-    // 1) Try preferredLanguages intersected with available localizations (exact or primary)
-    for pref in preferred {
-        let prefLower = pref.lowercased()
-        if available.contains(prefLower) {
-            addIfValid(prefLower)
-        } else {
-            // try primary language only
-            if let primary = Locale(identifier: pref).language.languageCode?.identifier.lowercased(),
-               available.contains(primary) {
-                addIfValid(primary)
-            }
-        }
-    }
-
-    // 2) Add developmentLocalization if not already added
-    if let dev = devLoc, !dev.isEmpty {
-        if !seen.contains(dev) {
-            if available.contains(dev) {
-                addIfValid(dev)
-            } else if let primary = Locale(identifier: dev).language.languageCode?.identifier.lowercased(),
-                      available.contains(primary) {
-                addIfValid(primary)
-            }
-        }
-    }
-
-    // 3) Add "en" fallback if not present
-    if !seen.contains("en") && available.contains("en") {
-        addIfValid("en")
-    }
-
-    return result
-}
-
-private func readInfoPlistStrings(in bundle: Bundle, for languageCode: String) -> [String: String]? {
-    // Attempt to find the best .lproj folder for the given languageCode
-    // Normalize language code to match folder names (e.g. zh-Hans.lproj, en.lproj)
-    // We try exact match or primary code variant
-
-    let lprojDirs = bundle.paths(forResourcesOfType: "lproj", inDirectory: nil).map { URL(fileURLWithPath: $0) }
-
-    // Normalize requested language code and primary code
-    let requestedLang = languageCode.lowercased()
-    let requestedPrimary = Locale(identifier: requestedLang).language.languageCode?.identifier.lowercased()
-
-    func matchesLanguage(_ folderName: String) -> Bool {
-        let folderLang = folderName.lowercased()
-        if folderLang == requestedLang {
-            return true
-        }
-        if let primary = requestedPrimary, folderLang == primary {
-            return true
-        }
-        return false
-    }
-
-    // Find matching .lproj folder URL
-    let matchedLproj = lprojDirs.first(where: {
-        matchesLanguage($0.deletingPathExtension().lastPathComponent)
-    }) ?? lprojDirs.first(where: {
-        // fallback: try just primary language if no exact match
-        guard let primary = requestedPrimary else { return false }
-        return $0.deletingPathExtension().lastPathComponent.lowercased() == primary
-    })
-
-    guard let lprojURL = matchedLproj else { return nil }
-
-    let infoPlistStringsURL = lprojURL.appendingPathComponent("InfoPlist.strings")
-
-    guard let dict = NSDictionary(contentsOf: infoPlistStringsURL) as? [String: String], !dict.isEmpty else {
-        return nil
-    }
-
-    return dict
+    return nil
 }
 
 private func specialCaseNameIfAny(for bundle: Bundle) -> String? {
     guard let bid = bundle.bundleIdentifier else { return nil }
     switch bid {
+    case "io.github.illyaness.LaunchNowLocal":
+        // 1.9.3 has no localized bundle name. Distinguish it from the Chinese build
+        // without changing the installed app or the path used to save its position.
+        guard bundle.infoDictionary?["CFBundleShortVersionString"] as? String == "1.9.3" else { return nil }
+        return NSLocalizedString("PreviousLocalVersion", value: "LaunchNow Local", comment: "")
     case "com.apple.Safari":
         return NSLocalizedString("Safari", comment: "Safari")
     case "com.apple.iWork.Pages":
@@ -171,11 +65,4 @@ private func specialCaseNameIfAny(for bundle: Bundle) -> String? {
     default:
         return nil
     }
-}
-
-private func specialCaseLocalizedName(for bundle: Bundle, fallback: String) -> String {
-    if let name = specialCaseNameIfAny(for: bundle) {
-        return name
-    }
-    return fallback
 }
