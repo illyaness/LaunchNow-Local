@@ -10,6 +10,8 @@
 "Style" = "Klassiek Launchpad (volledig scherm)";
 "ShowAppName" = "Toon app namen";
 "ScrollSensitivity" = "Scroll gevoeligheid";
+"DragAnimationSpeed" = "Animatiesnelheid bij slepen";
+"ReorderDelay" = "Wachttijd voor verschuiven";
 "Low" = "Laag";
 "High" = "Hoog";
 "Export" = "Configuratie exporteren";

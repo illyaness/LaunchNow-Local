@@ -9,6 +9,8 @@
 "Style" = "Thiết Kế LaunchPad Cổ Điển (Toàn Màn Hình)";
 "ShowAppName" = "Hiển thị tên ứng dụng";
 "ScrollSensitivity" = "Độ Nhạy Cuộn Chuột";
+"DragAnimationSpeed" = "Tốc độ hiệu ứng kéo";
+"ReorderDelay" = "Thời gian chờ dịch chuyển biểu tượng";
 "Low" = "Thấp";
 "High" = "Cao";
 "Export" = "Xuất Cài Đặt";

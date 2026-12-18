@@ -10,11 +10,11 @@ struct AppInfo: Identifiable, Equatable, Hashable {
     var id: String { url.path }
 
     static func == (lhs: AppInfo, rhs: AppInfo) -> Bool {
-        lhs.url == rhs.url
+        lhs.id == rhs.id
     }
 
     func hash(into hasher: inout Hasher) {
-        hasher.combine(url.path)
+        hasher.combine(id)
     }
 
     // MARK: - 创建 AppInfo

@@ -229,7 +229,6 @@ final class AppCacheManager: ObservableObject {
         context.interpolationQuality = .high
         context.setShouldAntialias(true)
 
-        let srcRect = CGRect(origin: .zero, size: CGSize(width: image.size.width, height: image.size.height))
         let dstRect = CGRect(origin: .zero, size: pixelSize)
 
         if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
@@ -273,10 +272,10 @@ final class AppCacheManager: ObservableObject {
         // 缓存网格布局相关的计算数据
         let layoutData = GridLayoutCacheData(
             totalItems: items.count,
-            itemsPerPage: 35,
-            columns: 7,
-            rows: 5,
-            pageCount: (items.count + 34) / 35
+            itemsPerPage: GridLayout.itemsPerPage,
+            columns: GridLayout.columns,
+            rows: GridLayout.rows,
+            pageCount: (items.count + GridLayout.itemsPerPage - 1) / GridLayout.itemsPerPage
         )
         let pageInfo = calculatePageInfo(for: items)
         let key = cacheKeyForGridLayout("main")
@@ -290,7 +289,7 @@ final class AppCacheManager: ObservableObject {
     
     /// 计算页面信息
     private func calculatePageInfo(for items: [LaunchpadItem]) -> [PageInfo] {
-        let itemsPerPage = 35
+        let itemsPerPage = GridLayout.itemsPerPage
         let pageCount = (items.count + itemsPerPage - 1) / itemsPerPage
         
         var pages: [PageInfo] = []

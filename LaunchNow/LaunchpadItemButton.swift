@@ -1,7 +1,34 @@
 import SwiftUI
 import AppKit
 import Combine
-// Shared animations
+// Shared by the grid, the drag preview and the receiving icon during a folder drop.
+struct FolderPlate: View {
+    let side: CGFloat
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: side * 0.2)
+        shape.fill(Color.clear)
+            .frame(width: side * 0.8, height: side * 0.8)
+            .glassEffect(.clear, in: shape)
+            .shadow(radius: 4)
+            .overlay(shape.stroke(Color.foundary.opacity(0.5), lineWidth: 2))
+    }
+}
+
+struct TileTitle: View {
+    let name: String
+    let width: CGFloat
+
+    var body: some View {
+        Text(name)
+            .font(.default)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .truncationMode(.tail)
+            .frame(width: width)
+            .foregroundStyle(.primary)
+    }
+}
 
 struct LaunchpadItemButton: View {
     let item: LaunchpadItem
@@ -10,7 +37,9 @@ struct LaunchpadItemButton: View {
     let isSelected: Bool
     let showAppNameBelowIcon: Bool
     var shouldAllowHover: Bool = true
-    var externalScale: CGFloat? = nil
+    var isFolderDropTarget: Bool = false
+    var landingTitle: String?
+    var dragAnimationSpeed: Double
     let onTap: () -> Void
     let onDoubleClick: (() -> Void)?
     
@@ -20,8 +49,9 @@ struct LaunchpadItemButton: View {
     private let doubleTapThreshold: TimeInterval = 0.3
     
     private var effectiveScale: CGFloat {
-        if let s = externalScale { return s }
-        return (isHovered && shouldAllowHover) ? 1.2 : 1.0
+        if landingTitle != nil { return 1 }
+        if isFolderDropTarget { return 1.1 }
+        return isHovered && shouldAllowHover ? 1.2 : 1
     }
     
     private var isFolderIcon: Bool {
@@ -58,7 +88,9 @@ struct LaunchpadItemButton: View {
         isSelected: Bool = false,
         showAppNameBelowIcon: Bool = true,
         shouldAllowHover: Bool = true,
-        externalScale: CGFloat? = nil,
+        isFolderDropTarget: Bool = false,
+        landingTitle: String? = nil,
+        dragAnimationSpeed: Double = 1,
         onTap: @escaping () -> Void,
         onDoubleClick: (() -> Void)? = nil) {
             self.item = item
@@ -67,7 +99,9 @@ struct LaunchpadItemButton: View {
             self.isSelected = isSelected
             self.showAppNameBelowIcon = showAppNameBelowIcon
             self.shouldAllowHover = shouldAllowHover
-            self.externalScale = externalScale
+            self.isFolderDropTarget = isFolderDropTarget
+            self.landingTitle = landingTitle
+            self.dragAnimationSpeed = dragAnimationSpeed
             self.onTap = onTap
             self.onDoubleClick = onDoubleClick
         }
@@ -75,19 +109,15 @@ struct LaunchpadItemButton: View {
     var body: some View {
         _ = folderIconRefreshToken
         let renderedIcon = resolveIcon()
+        let receiving = isFolderDropTarget || landingTitle != nil
+        // New folders preserve [dragged app, target app]. The target contracts into slot 1.
+        let tile = receiving && !isFolderIcon ? FolderIconLayout(side: iconSize).frame(for: 1) : nil
         return Button(action: handleTap) {
             VStack(spacing: 8) {
                 ZStack {
-                    if isFolderIcon {   
-                        RoundedRectangle(cornerRadius: iconSize * 0.2)
-                            .foregroundStyle(Color.clear)
-                            .frame(width: iconSize * 0.8, height: iconSize * 0.8)
-                            .glassEffect(.clear, in: RoundedRectangle(cornerRadius: iconSize * 0.2))
-                            .shadow(radius: 4)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: iconSize * 0.2)
-                                    .stroke(Color.foundary.opacity(0.5), lineWidth: 2)
-                            )
+                    if isFolderIcon || receiving {
+                        FolderPlate(side: iconSize)
+                            .transition(.scale(scale: 0.72).combined(with: .opacity))
                     }
                     
                     Image(nsImage: renderedIcon)
@@ -95,19 +125,26 @@ struct LaunchpadItemButton: View {
                         .interpolation(.high)
                         .antialiased(true)
                         .frame(width: iconSize, height: iconSize)
+                        .scaleEffect(tile.map { $0.width / iconSize } ?? 1)
+                        .offset(x: tile.map { $0.midX - iconSize / 2 } ?? 0,
+                                y: tile.map { $0.midY - iconSize / 2 } ?? 0)
                 }
                 .contentShape(Rectangle())
+                .overlay {
+                    if isFolderDropTarget {
+                        RoundedRectangle(cornerRadius: iconSize * 0.22)
+                            .stroke(Color.accentColor, lineWidth: 2.5)
+                            .padding(iconSize * 0.07)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .scaleEffect(isSelected ? 1.2 : effectiveScale)
                 .animation(LNAnimations.easeInOut, value: isHovered || isSelected)
+                .animation(LNAnimations.drag(speed: dragAnimationSpeed), value: receiving)
 
                 if showAppNameBelowIcon {
-                    Text(item.name)
-                        .font(.default)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.center)
-                        .truncationMode(.tail)
-                        .frame(width: labelWidth)
-                        .foregroundStyle(.primary)
+                    TileTitle(name: landingTitle ?? item.name, width: labelWidth)
+                        .contentTransition(.opacity)
                 }
             }
         }
@@ -183,6 +220,8 @@ extension LaunchpadItemButton: Equatable {
         lhs.isSelected == rhs.isSelected &&
         lhs.showAppNameBelowIcon == rhs.showAppNameBelowIcon &&
         lhs.shouldAllowHover == rhs.shouldAllowHover &&
-        lhs.externalScale == rhs.externalScale
+        lhs.isFolderDropTarget == rhs.isFolderDropTarget &&
+        lhs.landingTitle == rhs.landingTitle &&
+        lhs.dragAnimationSpeed == rhs.dragAnimationSpeed
     }
 }

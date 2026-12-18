@@ -10,6 +10,8 @@
 "Style" = "Stil: Klasik Launchpad (Tam Ekran)";
 "ShowAppName" = "Uygulama adını göster";
 "ScrollSensitivity" = "Kaydırma hassasiyeti";
+"DragAnimationSpeed" = "Sürükleme animasyonu hızı";
+"ReorderDelay" = "Simgelerin kayma gecikmesi";
 "Low" = "Düşük";
 "High" = "Yüksek";
 "Export" = "Verileri Dışa Aktar";

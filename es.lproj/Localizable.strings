@@ -2,6 +2,8 @@
 "Style" = "Launchpad Clásico (Pantalla Completa)";
 "ShowAppName" = "Mostrar nombre de la app";
 "ScrollSensitivity" = "Sensibilidad del desplazamiento";
+"DragAnimationSpeed" = "Velocidad de animación al arrastrar";
+"ReorderDelay" = "Espera antes de mover los iconos";
 "Low" = "Baja";
 "High" = "Alta";
 "Export" = "Exportar datos";

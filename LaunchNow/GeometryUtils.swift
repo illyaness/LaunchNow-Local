@@ -1,8 +1,62 @@
 import Foundation
 import SwiftUI
 
+/// The last pointer sample is an absolute position, never an animation target.
+/// Only the small correction from the release point to the final grid slot interpolates.
+struct DragPlacement: GeometryEffect {
+    let pointer: CGPoint
+    var travel: CGSize
+
+    var animatableData: CGSize.AnimatableData {
+        get { travel.animatableData }
+        set { travel.animatableData = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: pointer.x + travel.width - size.width / 2,
+                                              y: pointer.y + travel.height - size.height / 2))
+    }
+}
+
+/// A row change in a grid normally moves the item diagonally across every column.
+/// Cancel that part of the grid's interpolated position, letting a single tile
+/// leave one row and enter the next at its opposite edge.
+struct GridRowWrap: ViewModifier, Animatable {
+    var row: CGFloat
+    let rowWidth: CGFloat
+    let rowHeight: CGFloat
+
+    var animatableData: CGFloat {
+        get { row }
+        set { row = newValue }
+    }
+
+    private var fraction: CGFloat { row - row.rounded() }
+    var correction: CGSize { CGSize(width: fraction * rowWidth, height: -fraction * rowHeight) }
+    var visibility: Double {
+        let t = min(1, Double(abs(fraction)) * 2)
+        return 1 - t * t * (3 - 2 * t)
+    }
+
+    func body(content: Content) -> some View {
+        content.offset(correction).opacity(visibility)
+    }
+}
+
 // MARK: - Shared Geometry Utilities
 struct GeometryUtils {
+    // 两个相邻格子的间隙只有一个插入位置，与指针靠左还是靠右无关。
+    // 拖动项在同一集合且位于间隙之前时，移除它会使插入位置减一。
+    static func gapIndex(nearest: Int, point: CGPoint, center: CGPoint, columnWidth: CGFloat,
+                         columns: Int, count: Int, source: Int?) -> Int? {
+        guard columns > 1, columnWidth > 0, (0..<count).contains(nearest),
+              abs(point.x - center.x) >= columnWidth / 2 else { return nil }
+        let right = point.x < center.x ? nearest : nearest + 1
+        guard right < count, right % columns != 0 else { return nil }
+        if let source, source < right { return right - 1 }
+        return right
+    }
+
     static func cellOrigin(for index: Int,
                           containerSize: CGSize,
                           pageIndex: Int,

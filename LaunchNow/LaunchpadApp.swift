@@ -23,6 +23,7 @@ struct LaunchpadApp: App {
     }
 }
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static var shared: AppDelegate?
     
@@ -85,13 +86,45 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let gestureCompletionProgressThreshold: CGFloat = 0.52
     private let previewSmoothingFactor: CGFloat = 0.42
     
-    let appStore = AppStore()
+    lazy var appStore = AppStore()
     var modelContainer: ModelContainer?
     
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
         
-        setupWindow()
+        do {
+            try LayoutStorage.prepareForLaunch()
+            let url = try LayoutStorage.directory().appendingPathComponent("Data.store")
+            let container = try ModelContainer(for: TopItemData.self, PageEntryData.self,
+                                               configurations: ModelConfiguration(url: url))
+            guard appStore.configure(modelContext: container.mainContext) else {
+                throw NSError(domain: "LaunchNowLocal", code: 1,
+                              userInfo: [NSLocalizedDescriptionKey: appStore.layoutError ?? url.path])
+            }
+            modelContainer = container
+            setupWindow(container: container)
+        } catch {
+            // 不回退到其他库，避免把一次读取错误变成空布局。
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = NSLocalizedString("LayoutOpenFailed", value: "Cannot open the LaunchNow Local layout.", comment: "")
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+            NSApp.terminate(nil)
+            return
+        }
+        appStore.$layoutError
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] message in
+                guard let self, let message, self.appStore.layoutError == message,
+                      !self.appStore.isSetting else { return }
+                let alert = NSAlert()
+                alert.messageText = "LaunchNow Local"
+                alert.informativeText = message
+                alert.runModal()
+            }
+            .store(in: &cancellables)
         bindGestureSettings()
         appStore.performInitialScanIfNeeded()
         appStore.startAutoRescan()
@@ -141,7 +174,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .store(in: &cancellables)
     }
     
-    private func setupWindow() {
+    private func setupWindow(container: ModelContainer) {
         guard let screen = NSScreen.main else { return }
         
         // 非全屏模式下：加载上次保存的窗口尺寸；全屏模式使用屏幕尺寸
@@ -168,31 +201,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window?.contentMinSize = minimumContentSize
         window?.minSize = window?.frameRect(forContentRect: NSRect(origin: .zero, size: minimumContentSize)).size ?? minimumContentSize
         
-        // SwiftData 支持（固定到 Application Support 目录，避免替换应用后数据丢失）
-        do {
-            let fm = FileManager.default
-            let appSupport = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            let storeDir = appSupport.appendingPathComponent("LaunchNow", isDirectory: true)
-            if !fm.fileExists(atPath: storeDir.path) {
-                try fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
-            }
-            let storeURL = storeDir.appendingPathComponent("Data.store")
-
-            let configuration = ModelConfiguration(url: storeURL)
-            let container = try ModelContainer(for: TopItemData.self, PageEntryData.self, configurations: configuration)
-            modelContainer = container
-            appStore.configure(modelContext: container.mainContext)
-            window?.contentView = NSHostingView(rootView: LaunchpadView(appStore: appStore).modelContainer(container))
-        } catch {
-            // 回退到默认容器，保证功能可用
-            if let container = try? ModelContainer(for: TopItemData.self, PageEntryData.self) {
-                modelContainer = container
-                appStore.configure(modelContext: container.mainContext)
-                window?.contentView = NSHostingView(rootView: LaunchpadView(appStore: appStore).modelContainer(container))
-            } else {
-                window?.contentView = NSHostingView(rootView: LaunchpadView(appStore: appStore))
-            }
-        }
+        window?.contentView = NSHostingView(rootView: LaunchpadView(appStore: appStore).modelContainer(container))
         
         applyCornerRadius()
         applyPreviewVisual(scale: 1, alpha: 1)
@@ -254,8 +263,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         appStore.currentPage = 0
         appStore.searchText = ""
         appStore.openFolder = nil
-        appStore.saveAllOrder()
-        appStore.refresh()
+        if appStore.saveAllOrder() { appStore.refresh() }
         NotificationCenter.default.post(name: .launchpadWindowHidden, object: nil)
     }
 
@@ -813,6 +821,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if modelContainer != nil, !appStore.saveAllOrder() {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = NSLocalizedString("UnsavedLayout", value: "The current layout has not been saved.", comment: "")
+            alert.informativeText = appStore.layoutError ?? ""
+            alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
+            alert.addButton(withTitle: NSLocalizedString("QuitWithoutSaving", value: "Quit Without Saving", comment: ""))
+            if alert.runModal() != .alertSecondButtonReturn { return .terminateCancel }
+        }
         // 应用退出前保存当前窗口尺寸
         if let window = window, !appStore.isFullscreenMode, window.isVisible {
             savedWindowFrame = window.frame

@@ -9,6 +9,8 @@
 "Style" = "クラシック Launchpad (全画面)";
 "ShowAppName" = "アプリ名の表示";
 "ScrollSensitivity" = "スクロールの感度";
+"DragAnimationSpeed" = "ドラッグ時のアニメーション速度";
+"ReorderDelay" = "アイコンが移動するまでの時間";
 "Low" = "低い";
 "High" = "高い";
 "Export" = "データのエクスポート";

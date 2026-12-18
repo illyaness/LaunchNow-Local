@@ -9,6 +9,8 @@
 "Style" = "经典启动台界面（全屏）";
 "ShowAppName" = "显示应用名称";
 "ScrollSensitivity" = "滚动灵敏度";
+"DragAnimationSpeed" = "拖动动画速度";
+"ReorderDelay" = "图标让位等待时间";
 "Low" = "低";
 "High" = "高";
 "Export" = "导出数据";
@@ -77,4 +79,14 @@
 
 "Gesture" = "四指触控板手势";
 "MaterialOpacity" = "材质透明度";
-
+"LayoutReadFailed" = "无法读取布局，已暂停写入。";
+"LayoutSaveFailed" = "无法保存布局，请检查剩余空间和写入权限。";
+"LayoutImportFailed" = "导入失败，当前布局未更改。";
+"LayoutInvalid" = "布局数据为空、损坏或不兼容。";
+"LayoutOpenFailed" = "无法打开 LaunchNow Local 布局。请先退出预览版，检查磁盘空间后再试。";
+"UnsavedLayout" = "当前布局尚未保存。";
+"QuitWithoutSaving" = "不保存并退出";
+"ChooseExport" = "请选择保存新布局备份的位置。";
+"ChooseImport" = "请选择之前导出的、包含 Data.store 的文件夹。";
+"NoLocalRelease" = "这个分支还没有在 GitHub 发布安装包。";
+"UpdateUnavailable" = "暂时无法检查更新，请稍后重试。";

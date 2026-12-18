@@ -9,6 +9,8 @@
 "Style" = "Classic Launchpad (Fullscreen)";
 "ShowAppName" = "Show app name";
 "ScrollSensitivity" = "Scrolling sensitivity";
+"DragAnimationSpeed" = "Drag animation speed";
+"ReorderDelay" = "Delay before icons shift";
 "Low" = "Low";
 "High" = "High";
 "Export" = "Export Data";

@@ -9,6 +9,8 @@
 "Style" = "Klassisches Launchpad (Vollbild)";
 "ShowAppName" = "App-Namen anzeigen";
 "ScrollSensitivity" = "Scroll-Empfindlichkeit";
+"DragAnimationSpeed" = "Animationstempo beim Ziehen";
+"ReorderDelay" = "Wartezeit bis zum Verschieben";
 "Low" = "Niedrig";
 "High" = "Hoch";
 "Export" = "Daten exportieren";

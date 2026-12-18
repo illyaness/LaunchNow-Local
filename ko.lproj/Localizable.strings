@@ -9,6 +9,8 @@
 "Style" = "클래식 Launchpad (전체화면)";
 "ShowAppName" = "앱 이름 표시";
 "ScrollSensitivity" = "스크롤 민감도";
+"DragAnimationSpeed" = "드래그 애니메이션 속도";
+"ReorderDelay" = "아이콘 이동 대기 시간";
 "Low" = "낮음";
 "High" = "높음";
 "Export" = "내보내기";

@@ -10,8 +10,8 @@ struct GitHubRelease: Decodable {
 class Updater: ObservableObject {
     static let shared = Updater()
     
-    private let owner = "ggkevinnnn"
-    private let repo  = "LaunchNow"
+    private let owner = "illyaness"
+    private let repo  = "LaunchNow-Local"
     
     @Published var showAlert = false
     @Published var alertTitle = ""
@@ -21,9 +21,18 @@ class Updater: ObservableObject {
     func checkForUpdate() {
         guard let url = URL(string: "https://api.github.com/repos/\(owner)/\(repo)/releases/latest") else { return }
         
-        URLSession.shared.dataTask(with: url) { data, _, _ in
+        URLSession.shared.dataTask(with: url) { data, response, _ in
             guard let data = data,
                   let release = try? JSONDecoder().decode(GitHubRelease.self, from: data) else {
+                let unpublished = (response as? HTTPURLResponse)?.statusCode == 404
+                DispatchQueue.main.async {
+                    self.alertTitle = "LaunchNow Local"
+                    self.alertMessage = unpublished
+                        ? NSLocalizedString("NoLocalRelease", value: "No releases are published for this fork yet.", comment: "")
+                        : NSLocalizedString("UpdateUnavailable", value: "Cannot check for updates. Try again later.", comment: "")
+                    self.alertURL = nil
+                    self.showAlert = true
+                }
                 return
             }
             

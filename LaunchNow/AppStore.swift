@@ -9,7 +9,7 @@ final class AppStore: ObservableObject {
     @Published var showWelcomeSheet: Bool = false
     @Published var apps: [AppInfo] = []
     @Published var folders: [FolderInfo] = []
-    @Published var items: [LaunchpadItem] = []
+    @Published private(set) var items: [LaunchpadItem] = []
     @Published private(set) var filteredItems: [LaunchpadItem] = []
     @Published var isSetting = false
     @Published var currentPage = 0
@@ -31,6 +31,14 @@ final class AppStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(scrollSensitivity, forKey: "scrollSensitivity")
         }
+    }
+
+    @Published var dragAnimationSpeed = DragSettings.defaultSpeed {
+        didSet { UserDefaults.standard.set(dragAnimationSpeed, forKey: "dragAnimationSpeed") }
+    }
+
+    @Published var reorderDelay = DragSettings.defaultDelay {
+        didSet { UserDefaults.standard.set(reorderDelay, forKey: "reorderDelay") }
     }
     
     @Published var iconScale: Double = 0.8 {
@@ -84,9 +92,6 @@ final class AppStore: ObservableObject {
                 isFolderNameEditing = false
                 // Exit option mode
                 isOptionFolderMode = false
-                // Clear any in-progress folder creation state
-                isDragCreatingFolder = false
-                folderCreationTarget = nil
                 // Clear drag handoff states ONLY if not currently handing off a drag
                 if handoffDraggingApp == nil {
                     handoffDragScreenLocation = nil
@@ -100,8 +105,6 @@ final class AppStore: ObservableObject {
             }
         }
     }
-    @Published var isDragCreatingFolder = false
-    @Published var folderCreationTarget: AppInfo? = nil
     @Published var openFolderActivatedByKeyboard: Bool = false
     @Published var isFolderNameEditing: Bool = false
     @Published var handoffDraggingApp: AppInfo? = nil
@@ -112,6 +115,8 @@ final class AppStore: ObservableObject {
     @Published var gridRefreshTrigger: UUID = UUID()
     
     var modelContext: ModelContext?
+    @Published private(set) var layoutError: String?
+    private var needsSaveRetry = false
     
     private var isConfigured: Bool = false
 
@@ -120,6 +125,7 @@ final class AppStore: ObservableObject {
     private var pendingChangedAppPaths: Set<String> = []
     private var pendingForceFullScan: Bool = false
     private let fullRescanThreshold: Int = 50
+    private var scanGeneration = 0
 
     // 状态标记
     private var hasPerformedInitialScan: Bool = false
@@ -139,7 +145,7 @@ final class AppStore: ObservableObject {
     private var folderNameIndex: [String: String] = [:]
     
     // 计算属性
-    private var itemsPerPage: Int { 35 }
+    private var itemsPerPage: Int { GridLayout.itemsPerPage }
     
     private let systemDefaultSearchPaths: [String] = [
         "/Applications",
@@ -190,6 +196,19 @@ final class AppStore: ObservableObject {
             }
         }
         return result
+    }
+
+    // 目录临时离线和用户从搜索范围移除目录是两件事。仅保护仍在设置中的目录。
+    private var unavailableCustomRoots: Set<String> {
+        Set(customSearchPaths.compactMap { raw -> String? in
+            let path = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath).standardizedFileURL.path
+            let manager = FileManager.default
+            return manager.isReadableFile(atPath: path) && manager.isExecutableFile(atPath: path) ? nil : path
+        })
+    }
+
+    private static func isUnavailable(_ path: String, in roots: Set<String>) -> Bool {
+        roots.contains { path.hasPrefix($0 + "/") }
     }
 
     private func isPathUnderEffectiveSearchPaths(_ path: String) -> Bool {
@@ -284,6 +303,8 @@ final class AppStore: ObservableObject {
     }
 
     init() {
+        dragAnimationSpeed = DragSettings.speed(UserDefaults.standard.object(forKey: "dragAnimationSpeed") as? Double)
+        reorderDelay = DragSettings.delay(UserDefaults.standard.object(forKey: "reorderDelay") as? Double)
         self.isFullscreenMode = UserDefaults.standard.bool(forKey: "isFullscreenMode")
         self.scrollSensitivity = UserDefaults.standard.double(forKey: "scrollSensitivity")
         // 如果没有保存过设置，使用默认值
@@ -322,26 +343,13 @@ final class AppStore: ObservableObject {
         self.customSearchPaths = []
     }
 
-    func configure(modelContext: ModelContext) {
+    @discardableResult
+    func configure(modelContext: ModelContext) -> Bool {
         self.modelContext = modelContext
+        // The layout writer owns this context. SwiftData must not autosave a partial import.
+        modelContext.autosaveEnabled = false
+        guard loadAllOrder() else { return false }
         self.isConfigured = true
-        
-        // 立即尝试加载持久化数据（如果已有数据）——不要过早设置标记，等待加载完成时设置
-        if !hasAppliedOrderFromStore {
-            loadAllOrder()
-        }
-        
-        $apps
-            .map { !$0.isEmpty }
-            .removeDuplicates()
-            .filter { $0 }
-            .sink { [weak self] _ in
-                guard let self else { return }
-                if !self.hasAppliedOrderFromStore {
-                    self.loadAllOrder()
-                }
-            }
-            .store(in: &cancellables)
         
         // 监听items变化，自动保存排序
         $items
@@ -372,6 +380,7 @@ final class AppStore: ObservableObject {
         
         filteredItems = items
         applyHiddenApps()
+        return true
     }
 
     // MARK: - Order Persistence
@@ -382,9 +391,7 @@ final class AppStore: ObservableObject {
     // MARK: - Initial scan (once)
     func performInitialScanIfNeeded() {
         // 先尝试加载持久化数据，避免被扫描覆盖（不提前设置标记）
-        if !hasAppliedOrderFromStore {
-            loadAllOrder()
-        }
+        guard hasAppliedOrderFromStore || loadAllOrder() else { return }
         
         // 然后进行扫描，但保持现有顺序
         hasPerformedInitialScan = true
@@ -439,11 +446,14 @@ final class AppStore: ObservableObject {
         }
     }
     
-    /// 智能扫描应用：保持现有排序，新增应用放到最后，缺失应用移除，自动页面内补位
+    /// 只在后台扫描磁盘，合并时使用主线程上的最新布局。
     func scanApplicationsWithOrderPreservation() {
+        scanGeneration += 1
+        let generation = scanGeneration
+        let unavailable = unavailableCustomRoots
+        let paths = effectiveApplicationSearchPaths()
         DispatchQueue.global(qos: .userInitiated).async {
             var found: [AppInfo] = []
-            var seenPaths = Set<String>()
 
             // 使用并发队列加速扫描
             let scanQueue = DispatchQueue(label: "app.scan", attributes: .concurrent)
@@ -451,7 +461,7 @@ final class AppStore: ObservableObject {
             let lock = NSLock()
             
             // 扫描所有应用
-            for path in self.effectiveApplicationSearchPaths() {
+            for path in paths {
                 group.enter()
                 scanQueue.async {
                     let url = URL(fileURLWithPath: path)
@@ -478,7 +488,6 @@ final class AppStore: ObservableObject {
                         // 线程安全地合并结果
                         lock.lock()
                         found.append(contentsOf: localFound)
-                        seenPaths.formUnion(localSeenPaths)
                         lock.unlock()
                     }
                     group.leave()
@@ -487,45 +496,17 @@ final class AppStore: ObservableObject {
             
             group.wait()
             
-            // 去重和排序 - 使用更安全的方法
-            var uniqueApps: [AppInfo] = []
-            var uniqueSeenPaths = Set<String>()
-            
-            for app in found {
-                if !uniqueSeenPaths.contains(app.url.path) {
-                    uniqueSeenPaths.insert(app.url.path)
-                    uniqueApps.append(app)
-                }
+            let scanned = found.uniqueByID().sorted {
+                $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
             }
-            
-            // 保持现有应用的顺序，只对新应用按名称排序
-            var newApps: [AppInfo] = []
-            var existingAppPaths = Set<String>()
-            
-            let uniqueAppByPath = Dictionary(uniqueKeysWithValues: uniqueApps.map { ($0.url.path, $0) })
-
-            // 首先保持现有应用的顺序，同时采用本次扫描到的新图标/名称
-            for app in self.apps {
-                if let refreshedApp = uniqueAppByPath[app.url.path] {
-                    newApps.append(refreshedApp)
-                    existingAppPaths.insert(app.url.path)
-                }
-            }
-            
-            // 然后添加新应用，按名称排序
-            let newAppPaths = uniqueApps.filter { !existingAppPaths.contains($0.url.path) }
-            let sortedNewApps = newAppPaths.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-            newApps.append(contentsOf: sortedNewApps)
-            
             DispatchQueue.main.async {
-                self.processScannedApplications(newApps)
-                
-                // 扫描完成后生成缓存
+                guard self.scanGeneration == generation else { return }
+                self.processScannedApplications(scanned, unavailableAtStart: unavailable)
                 self.generateCacheAfterScan()
             }
         }
     }
-    
+
     /// 手动触发完全重新扫描（用于设置中的手动刷新）
     func forceFullRescan() {
         // 清除缓存
@@ -535,466 +516,30 @@ final class AppStore: ObservableObject {
         scanApplicationsWithOrderPreservation()
     }
     
-    /// 处理扫描到的应用，智能匹配现有排序
-    private func processScannedApplications(_ newApps: [AppInfo]) {
-        // 保存当前 items 的顺序和结构
-        let currentItems = self.items
-        
-        // 创建新应用列表，但保持现有顺序
-        var updatedApps: [AppInfo] = []
-        var newAppsToAdd: [AppInfo] = []
-        
-        let scannedAppByPath = Dictionary(uniqueKeysWithValues: newApps.map { ($0.url.path, $0) })
+    /// 按旧清单顺序更新已有的应用，新增应用只合并一次。槽位顺序以当前网格为准。
+    func processScannedApplications(_ scanned: [AppInfo], unavailableAtStart: Set<String> = []) {
+        let unavailable = unavailableAtStart.union(unavailableCustomRoots)
+        let byPath = scanned.firstByID
+        let previous = apps.uniqueByID()
+        let known = Set(previous.map(\.id))
+        apps = previous.compactMap { app in
+            byPath[app.id] ?? (Self.isUnavailable(app.id, in: unavailable) ? app : nil)
+        } + scanned.filter { !known.contains($0.id) }
 
-        // 第一步：保持现有应用的顺序，只更新仍然存在的应用信息与图标
-        for app in self.apps {
-            if let refreshedApp = scannedAppByPath[app.url.path] {
-                // 应用仍然存在，保持原有位置
-                updatedApps.append(refreshedApp)
-            } else {
-                // 应用已删除，从所有相关位置移除
-                self.removeDeletedApp(app)
+        // 文件夹可以包含扫描目录外的应用。仅移除已不存在的成员，保留名称和顺序。
+        folders = folders.map { folder in
+            var updated = folder
+            updated.apps = folder.apps.uniqueByID().compactMap { app in
+                if let current = byPath[app.id] { return current }
+                return Self.isUnavailable(app.id, in: unavailable) || FileManager.default.fileExists(atPath: app.id) ? app : nil
             }
+            return updated
         }
-        
-        // 第二步：找出新增的应用
-        for newApp in newApps {
-            if !self.apps.contains(where: { $0.url.path == newApp.url.path }) {
-                newAppsToAdd.append(newApp)
-            }
-        }
-        
-        // 第三步：将新增应用添加到末尾，保持现有应用顺序不变
-        updatedApps.append(contentsOf: newAppsToAdd)
-        
-        // 更新应用列表
-        self.apps = updatedApps
-        self.refreshAppSnapshotsInFolders()
         FolderInfo.clearIconCache()
-        
-        // 第四步：智能重建项目列表，保持用户排序
-        self.smartRebuildItemsWithOrderPreservation(currentItems: currentItems, newApps: newAppsToAdd)
-        
-        // 第五步：自动页面内补位
-        self.compactItemsWithinPages()
-        
-        // 第六步：保存新的顺序
-        self.saveAllOrder()
-        
-        // 触发界面更新
-        self.triggerFolderUpdate()
-        self.triggerGridRefresh()
-    }
-    
-    /// 移除已删除的应用
-    private func removeDeletedApp(_ deletedApp: AppInfo) {
-        // 从文件夹中移除
-        for folderIndex in self.folders.indices {
-            self.folders[folderIndex].apps.removeAll { $0 == deletedApp }
-        }
-        
-        // 清理空文件夹
-        self.folders.removeAll { $0.apps.isEmpty }
-        
-        // 从顶层项目中移除，替换为空槽位
-        for itemIndex in self.items.indices {
-            if case let .app(app) = self.items[itemIndex], app == deletedApp {
-                self.items[itemIndex] = .empty(UUID().uuidString)
-            }
-        }
-        self.compactItemsWithinPages()
-    }
-    
-    
-    /// 严格保持现有顺序的重建方法
-    private func rebuildItemsWithStrictOrderPreservation(currentItems: [LaunchpadItem]) {
-        
-        var newItems: [LaunchpadItem] = []
-        let appsInFolders = Set(self.folders.flatMap { $0.apps })
-        
-        // 严格保持现有项目的顺序和位置
-        for (_, item) in currentItems.enumerated() {
-            switch item {
-            case .folder(let folder):
-                // 检查文件夹是否仍然存在
-                if self.folders.contains(where: { $0.id == folder.id }) {
-                    // 更新文件夹引用，保持原有位置
-                    if let updatedFolder = self.folders.first(where: { $0.id == folder.id }) {
-                        newItems.append(.folder(updatedFolder))
-                    } else {
-                        // 文件夹被删除，保持空槽位
-                        newItems.append(.empty(UUID().uuidString))
-                    }
-                } else {
-                    // 文件夹被删除，保持空槽位
-                    newItems.append(.empty(UUID().uuidString))
-                }
-                
-            case .app(let app):
-                // 检查应用是否仍然存在
-                if self.apps.contains(where: { $0.url.path == app.url.path }) && !isAppHidden(path: app.url.path) {
-                    if !appsInFolders.contains(app) {
-                        // 应用仍然存在且不在文件夹中，保持原有位置
-                        let refreshedApp = self.apps.first(where: { $0.url.path == app.url.path }) ?? app
-                        newItems.append(.app(refreshedApp))
-                    } else {
-                        // 应用现在在文件夹中，保持空槽位
-                        newItems.append(.empty(UUID().uuidString))
-                    }
-                } else {
-                    // 应用已删除，保持空槽位
-                    newItems.append(.empty(UUID().uuidString))
-                }
-                
-            case .empty(let token):
-                // 保持空槽位，维持页面布局
-                newItems.append(.empty(token))
-            }
-        }
-        
-        // 添加新增的自由应用（不在任何文件夹中）到最后一页的最后面
-        let existingAppPaths = Set(newItems.compactMap { item in
-            if case let .app(app) = item { return app.url.path } else { return nil }
-        })
-        let newFreeApps = self.apps.filter { app in
-            !appsInFolders.contains(app) && !existingAppPaths.contains(app.url.path) && !isAppHidden(path: app.url.path)
-        }
-        if !newFreeApps.isEmpty {
-            let itemsPerPage = self.itemsPerPage
-            let currentPages = (newItems.count + itemsPerPage - 1) / itemsPerPage
-            let lastPageStart = currentPages > 0 ? (currentPages - 1) * itemsPerPage : 0
-            let lastPageRange = lastPageStart..<lastPageStart+itemsPerPage
-            // 收集最后一页的empty槽索引
-            var lastPageEmptyIndices: [Int] = []
-            for idx in lastPageRange {
-                if idx < newItems.count, case .empty = newItems[idx] {
-                    lastPageEmptyIndices.append(idx)
-                }
-            }
-            var appsToInsert = newFreeApps[...]
-            // 先填充已有empty
-            for idx in lastPageEmptyIndices.prefix(appsToInsert.count) {
-                if let app = appsToInsert.first {
-                    newItems[idx] = .app(app)
-                    appsToInsert = appsToInsert.dropFirst()
-                }
-            }
-            // 如果还有剩余app，先补空到完整页，再append到新页
-            if !appsToInsert.isEmpty {
-                let lastPageCount = newItems.count - lastPageStart
-                if lastPageCount < itemsPerPage {
-                    for _ in 0..<(itemsPerPage - lastPageCount) {
-                        newItems.append(.empty(UUID().uuidString))
-                    }
-                }
-                for app in appsToInsert {
-                    newItems.append(.app(app))
-                }
-            }
-        }
-        
-        self.items = newItems
-    }
-    
-    private func insertAppsAtEndOfCurrentPageBeforeEmpties(items: inout [LaunchpadItem], apps: inout [AppInfo]) {
-        guard !apps.isEmpty else { return }
-        let p = self.itemsPerPage
-        // 计算当前页的区间
-        let pageStart = max(0, currentPage) * p
-        let pageEnd = pageStart + p
-
-        // 确保 items 至少覆盖当前页范围，不足则以 empty 填充
-        if items.count < pageEnd {
-            let need = pageEnd - items.count
-            for _ in 0..<need { items.append(.empty(UUID().uuidString)) }
-        }
-
-        // 在当前页范围内找到第一个 empty 的索引
-        var firstEmptyIndex: Int? = nil
-        if pageStart < items.count {
-            let end = min(pageEnd, items.count)
-            var i = pageStart
-            while i < end {
-                if case .empty = items[i] {
-                    firstEmptyIndex = i
-                    break
-                }
-                i += 1
-            }
-        }
-
-        guard let startIndex = firstEmptyIndex else { return }
-
-        // 依次用新应用替换 empty，直到没有 empty 或没有新应用
-        var insertIndex = startIndex
-        while insertIndex < pageEnd, !apps.isEmpty {
-            if case .empty = items[insertIndex] {
-                let app = apps.removeFirst()
-                items[insertIndex] = .app(app)
-            }
-            insertIndex += 1
-        }
-    }
-    
-    /// 智能重建项目列表，保持用户排序
-    private func smartRebuildItemsWithOrderPreservation(currentItems: [LaunchpadItem], newApps: [AppInfo]) {
-        
-        // 保存当前的持久化数据，但不立即加载（避免覆盖现有顺序）
-        let hasPersistedData = self.hasPersistedOrderData()
-        
-        if hasPersistedData {
-            
-            // 智能合并现有顺序和持久化数据
-            self.mergeCurrentOrderWithPersistedData(currentItems: currentItems, newApps: newApps)
-        } else {
-            
-            // 没有持久化数据时，使用扫描结果重新构建
-            self.rebuildFromScannedApps(newApps: newApps)
-        }
-        
-    }
-    
-    /// 检查是否有持久化数据
-    private func hasPersistedOrderData() -> Bool {
-        guard let modelContext = self.modelContext else { return false }
-        
-        do {
-            let pageEntries = try modelContext.fetch(FetchDescriptor<PageEntryData>())
-            let topItems = try modelContext.fetch(FetchDescriptor<TopItemData>())
-            return !pageEntries.isEmpty || !topItems.isEmpty
-        } catch {
-            return false
-        }
-    }
-    
-    /// 智能合并现有顺序和持久化数据
-    private func mergeCurrentOrderWithPersistedData(currentItems: [LaunchpadItem], newApps: [AppInfo]) {
-        
-        // 保存当前的项目顺序
-        let currentOrder = currentItems
-        
-        // 加载持久化数据，但只更新文件夹信息
-        self.loadFoldersFromPersistedData()
-        
-        // 重建项目列表，严格保持现有顺序
-        var newItems: [LaunchpadItem] = []
-        let appsInFolders = Set(self.folders.flatMap { $0.apps })
-        
-        // 第一步：处理现有项目，保持顺序
-        for (_, item) in currentOrder.enumerated() {
-            switch item {
-            case .folder(let folder):
-                // 检查文件夹是否仍然存在
-                if self.folders.contains(where: { $0.id == folder.id }) {
-                    // 更新文件夹引用，保持原有位置
-                    if let updatedFolder = self.folders.first(where: { $0.id == folder.id }) {
-                        newItems.append(.folder(updatedFolder))
-                    } else {
-                        // 文件夹被删除，保持空槽位
-                        newItems.append(.empty(UUID().uuidString))
-                    }
-                } else {
-                    // 文件夹被删除，保持空槽位
-                    newItems.append(.empty(UUID().uuidString))
-                }
-                
-            case .app(let app):
-                // 检查应用是否仍然存在
-                if self.apps.contains(where: { $0.url.path == app.url.path }) && !isAppHidden(path: app.url.path) {
-                    if !appsInFolders.contains(app) {
-                        // 应用仍然存在且不在文件夹中，保持原有位置
-                        newItems.append(.app(app))
-                    } else {
-                        // 应用现在在文件夹中，保持空槽位
-                        newItems.append(.empty(UUID().uuidString))
-                    }
-                } else {
-                    // 应用已删除，保持空槽位
-                    newItems.append(.empty(UUID().uuidString))
-                }
-                
-            case .empty(let token):
-                // 保持空槽位，维持页面布局
-                newItems.append(.empty(token))
-            }
-        }
-        
-        // 第二步：添加新增的自由应用（不在任何文件夹中）
-        let existingAppPaths = Set(newItems.compactMap { item in
-            if case let .app(app) = item { return app.url.path } else { return nil }
-        })
-
-        var newFreeApps = self.apps.filter { app in
-            !appsInFolders.contains(app) && !existingAppPaths.contains(app.url.path) && !isAppHidden(path: app.url.path)
-        }
-
-        if !newFreeApps.isEmpty {
-            // 先优先插入到“当前页面”的末尾（在 empty 之前）
-            insertAppsAtEndOfCurrentPageBeforeEmpties(items: &newItems, apps: &newFreeApps)
-
-            // 若仍有剩余，再回退到原有策略：优先填充“最后一页”的 empty，然后必要时扩展新页
-            if !newFreeApps.isEmpty {
-                let itemsPerPage = self.itemsPerPage
-                let currentPages = (newItems.count + itemsPerPage - 1) / itemsPerPage
-                let lastPageStart = currentPages > 0 ? (currentPages - 1) * itemsPerPage : 0
-                let lastPageRange = lastPageStart..<lastPageStart+itemsPerPage
-                // 收集最后一页的empty槽索引
-                var lastPageEmptyIndices: [Int] = []
-                for idx in lastPageRange {
-                    if idx < newItems.count, case .empty = newItems[idx] {
-                        lastPageEmptyIndices.append(idx)
-                    }
-                }
-                var appsToInsert = ArraySlice(newFreeApps)
-                // 先填充已有empty
-                for idx in lastPageEmptyIndices.prefix(appsToInsert.count) {
-                    if let app = appsToInsert.first {
-                        newItems[idx] = .app(app)
-                        appsToInsert = appsToInsert.dropFirst()
-                    }
-                }
-                // 如果还有剩余app，先补空到完整页，再append到新页
-                if !appsToInsert.isEmpty {
-                    let lastPageCount = newItems.count - lastPageStart
-                    if lastPageCount < itemsPerPage {
-                        for _ in 0..<(itemsPerPage - lastPageCount) {
-                            newItems.append(.empty(UUID().uuidString))
-                        }
-                    }
-                    for app in appsToInsert {
-                        newItems.append(.app(app))
-                    }
-                }
-            }
-        }
-        
-        self.items = newItems
-
-    }
-    
-    /// 从扫描结果重新构建（没有持久化数据时）
-    private func rebuildFromScannedApps(newApps: [AppInfo]) {
-        
-        // 创建新的应用列表
-        var newItems: [LaunchpadItem] = []
-        
-        // 添加所有自由应用（不在文件夹中的），保持现有顺序
-        let appsInFolders = Set(self.folders.flatMap { $0.apps })
-        let freeApps = self.apps.filter { !appsInFolders.contains($0) && !isAppHidden(path: $0.url.path) }
-        
-        // 保持现有顺序，不重新排序
-        for app in freeApps {
-            newItems.append(.app(app))
-        }
-        
-        // 添加文件夹
-        for folder in self.folders {
-            newItems.append(.folder(folder))
-        }
-        
-        // 添加新增应用
-        for app in newApps where !isAppHidden(path: app.url.path) {
-            if !appsInFolders.contains(app) && !freeApps.contains(app) {
-                newItems.append(.app(app))
-            }
-        }
-        
-        // 优先把新增应用放到“当前页面”的末尾（在 empty 之前）
-        if !newApps.isEmpty {
-            var appsToPlace = newApps.filter { !isAppHidden(path: $0.url.path) }
-            insertAppsAtEndOfCurrentPageBeforeEmpties(items: &newItems, apps: &appsToPlace)
-
-            // 若仍有剩余，回退到原有策略：填充最后一页 empty，必要时扩展新页
-            if !appsToPlace.isEmpty {
-                let itemsPerPage = self.itemsPerPage
-                let currentPages = (newItems.count + itemsPerPage - 1) / itemsPerPage
-                let lastPageStart = currentPages > 0 ? (currentPages - 1) * itemsPerPage : 0
-                let lastPageRange = lastPageStart..<lastPageStart+itemsPerPage
-
-                // 收集最后一页的 empty 槽位
-                var lastPageEmptyIndices: [Int] = []
-                for idx in lastPageRange {
-                    if idx < newItems.count, case .empty = newItems[idx] {
-                        lastPageEmptyIndices.append(idx)
-                    }
-                }
-
-                var remains = ArraySlice(appsToPlace)
-                for idx in lastPageEmptyIndices.prefix(remains.count) {
-                    if let app = remains.first {
-                        newItems[idx] = .app(app)
-                        remains = remains.dropFirst()
-                    }
-                }
-
-                if !remains.isEmpty {
-                    let lastPageCount = newItems.count - lastPageStart
-                    if lastPageCount < itemsPerPage {
-                        for _ in 0..<(itemsPerPage - lastPageCount) {
-                            newItems.append(.empty(UUID().uuidString))
-                        }
-                    }
-                    for app in remains {
-                        newItems.append(.app(app))
-                    }
-                }
-            }
-        }
-
-        // 最后确保最后一页是完整的（如果不是最后一页，填充空槽位）
-        let itemsPerPage = self.itemsPerPage
-        let currentPages = (newItems.count + itemsPerPage - 1) / itemsPerPage
-        let lastPageStart = currentPages > 0 ? (currentPages - 1) * itemsPerPage : 0
-        let lastPageEnd = newItems.count
-
-        if lastPageEnd < lastPageStart + itemsPerPage {
-            let remainingSlots = itemsPerPage - (lastPageEnd - lastPageStart)
-            for _ in 0..<remainingSlots {
-                newItems.append(.empty(UUID().uuidString))
-            }
-        }
-
-        self.items = newItems
-    }
-    
-    /// 只加载文件夹信息，不重建项目顺序
-    private func loadFoldersFromPersistedData() {
-        guard let modelContext = self.modelContext else { return }
-        
-        do {
-            // 尝试从新的"页-槽位"模型读取文件夹信息
-            let saved = try modelContext.fetch(FetchDescriptor<PageEntryData>(
-                sortBy: [SortDescriptor(\.pageIndex, order: .forward), SortDescriptor(\.position, order: .forward)]
-            ))
-            
-            if !saved.isEmpty {
-                // 构建文件夹
-                var folderMap: [String: FolderInfo] = [:]
-                var foldersInOrder: [FolderInfo] = []
-                
-                for row in saved where row.kind == "folder" {
-                    guard let fid = row.folderId else { continue }
-                    if folderMap[fid] != nil { continue }
-                    
-                    let folderApps: [AppInfo] = row.appPaths.compactMap { path in
-                        if isAppHidden(path: path) { return nil }
-                        if let existing = apps.first(where: { $0.url.path == path }) {
-                            return existing
-                        }
-                        let url = URL(fileURLWithPath: path)
-                        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-                        return self.appInfo(from: url)
-                    }
-                    
-                    let folder = FolderInfo(id: fid, name: row.folderName ?? NSLocalizedString("Untitled", comment: "Untitled"), apps: folderApps, createdAt: row.createdAt)
-                    folderMap[fid] = folder
-                    foldersInOrder.append(folder)
-                }
-                
-                self.folders = foldersInOrder
-            }
-        } catch {
-        }
+        rebuildItems(preferredPage: currentPage)
+        saveAllOrder()
+        triggerFolderUpdate()
+        triggerGridRefresh()
     }
 
     deinit {
@@ -1127,7 +672,7 @@ final class AppStore: ObservableObject {
         fsEventsStateLock.unlock()
         
         if shouldFull {
-            scanApplications()
+            scanApplicationsWithOrderPreservation()
             return
         }
         
@@ -1175,12 +720,14 @@ final class AppStore: ObservableObject {
                 
                 // 应用删除
                 if changes.contains(where: { if case .remove = $0 { return true } else { return false } }) {
-                    var indicesToRemove: [Int] = []
+                    var indicesToRemove = Set<Int>()
+                    let unavailable = self.unavailableCustomRoots
                     var map: [String: Int] = [:]
                     for (idx, app) in self.apps.enumerated() { map[app.url.path] = idx }
                     for change in changes {
-                        if case .remove(let path) = change, let idx = map[path] {
-                            indicesToRemove.append(idx)
+                        if case .remove(let path) = change, let idx = map[path],
+                           !Self.isUnavailable(path, in: unavailable) {
+                            indicesToRemove.insert(idx)
                         }
                     }
                     for idx in indicesToRemove.sorted(by: >) {
@@ -1217,7 +764,8 @@ final class AppStore: ObservableObject {
                 // 新增应用
                 let inserts: [AppInfo] = changes.compactMap { if case .insert(let info) = $0 { return info } else { return nil } }
                 if !inserts.isEmpty {
-                    self.apps.append(contentsOf: inserts)
+                    // 事件合并期间可能已有另一批扫描加入了同一路径。
+                    self.apps = (self.apps + inserts).uniqueByID()
                     self.apps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
                     self.rebuildItems()
                 }
@@ -1299,7 +847,7 @@ final class AppStore: ObservableObject {
         for item in items {
             switch item {
             case .app(let app):
-                if !isAppHidden(path: app.url.path),
+                if !searchedApps.contains(app.id), !isAppHidden(path: app.url.path),
                    let name = appIndex[app.url.path], name.contains(query) {
                     result.append(.app(app))
                     searchedApps.insert(app.url.path)
@@ -1338,13 +886,9 @@ final class AppStore: ObservableObject {
         rebuildFilteredItems(items: items, searchText: searchText)
     }
 
-    func refreshFilteredItemsForImmediateUIConsistency() {
-        refreshFilteredItemsImmediately()
-    }
-
     private func syncFolderSnapshotsIntoItems() {
         guard !items.isEmpty else { return }
-        let folderByID = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
+        let folderByID = folders.firstByID
         var didChange = false
 
         for idx in items.indices {
@@ -1363,41 +907,6 @@ final class AppStore: ObservableObject {
 
         if didChange {
             refreshFilteredItemsImmediately()
-        }
-    }
-
-    private func refreshAppSnapshotsInFolders() {
-        let appByPath = Dictionary(uniqueKeysWithValues: apps.map { ($0.url.path, $0) })
-        var didChange = false
-
-        for folderIndex in folders.indices {
-            var folder = folders[folderIndex]
-            var refreshedApps: [AppInfo] = []
-            refreshedApps.reserveCapacity(folder.apps.count)
-
-            for app in folder.apps {
-                if let refreshedApp = appByPath[app.url.path] {
-                    refreshedApps.append(refreshedApp)
-                } else {
-                    refreshedApps.append(app)
-                }
-            }
-
-            let unchanged = zip(folder.apps, refreshedApps).allSatisfy { currentApp, refreshedApp in
-                currentApp.url.path == refreshedApp.url.path &&
-                currentApp.name == refreshedApp.name &&
-                currentApp.icon === refreshedApp.icon
-            }
-
-            if !unchanged {
-                folder.apps = refreshedApps
-                folders[folderIndex] = folder
-                didChange = true
-            }
-        }
-
-        if didChange {
-            syncFolderSnapshotsIntoItems()
         }
     }
 
@@ -1424,12 +933,22 @@ final class AppStore: ObservableObject {
     }
     
     // MARK: - 文件夹管理
+    // 从搜索结果执行“移至文件夹”时，应用可能仍属于原文件夹。
+    // 仅在确认目标后移出，不创建临时顶层副本，也不改变目标槽位的索引。
+    private func detachFolderMember(_ app: AppInfo, except targetID: String? = nil) {
+        guard let source = folders.firstIndex(where: { $0.id != targetID && $0.apps.contains(app) }) else { return }
+        folders[source].apps.removeAll { $0.id == app.id }
+        if folders[source].apps.isEmpty { folders.remove(at: source) }
+        syncFolderSnapshotsIntoItems()
+    }
+
     func createFolder(with apps: [AppInfo], name: String = NSLocalizedString("Untitled", comment: "Untitled")) -> FolderInfo {
         return createFolder(with: apps, name: name, insertAt: nil)
     }
 
     func createFolder(with apps: [AppInfo], name: String = NSLocalizedString("Untitled", comment: "Untitled"), insertAt insertIndex: Int?) -> FolderInfo {
-        let folder = FolderInfo(name: name, apps: apps)
+        for app in apps { detachFolderMember(app) }
+        let folder = FolderInfo(name: name, apps: apps.uniqueByID())
         folders.append(folder)
 
         // 从应用列表中移除已添加到文件夹的应用（顶层 apps）
@@ -1479,6 +998,8 @@ final class AppStore: ObservableObject {
     }
     
     func addAppToFolder(_ app: AppInfo, folder: FolderInfo) {
+        guard folders.contains(folder) else { return }
+        detachFolderMember(app, except: folder.id)
         guard let folderIndex = folders.firstIndex(of: folder) else { return }
         
         // 创建新的FolderInfo实例，确保SwiftUI能够检测到变化
@@ -1554,7 +1075,7 @@ final class AppStore: ObservableObject {
         }
         
         // Detect if we're in the middle of a drag handoff out of the folder
-        let currentEventType = NSApp.currentEvent?.type
+        let currentEventType = NSApp?.currentEvent?.type
         let isDraggingNow = (currentEventType == .leftMouseDragged)
         let isHandoffDrag = isDraggingNow || handoffDraggingApp != nil || handoffDragScreenLocation != nil
         
@@ -1639,14 +1160,22 @@ final class AppStore: ObservableObject {
     
     // 一键重置布局：完全重新扫描应用，删除所有文件夹、排序和empty填充
     func resetLayout() {
+        guard let modelContext, hasAppliedOrderFromStore else { return }
+        do {
+            try writeLayout([], to: modelContext)
+            needsSaveRetry = false
+            layoutError = nil
+        } catch {
+            reportLayoutError(NSLocalizedString("LayoutSaveFailed", value: "Cannot save the layout. Check disk space and permissions.", comment: ""), error)
+            return
+        }
+
         // 关闭打开的文件夹
+        scanGeneration += 1
         openFolder = nil
         
         // 清空所有文件夹和排序数据
         folders.removeAll()
-        
-        // 清除所有持久化的排序数据
-        clearAllPersistedData()
         
         // 清除缓存
         cacheManager.clearAllCaches()
@@ -1675,435 +1204,224 @@ final class AppStore: ObservableObject {
         }
     }
     
-    /// 单页内自动补位：将每页的 .empty 槽位移动到该页尾部，保持非空项的相对顺序
     func compactItemsWithinPages() {
-        guard !items.isEmpty else { return }
-        let itemsPerPage = self.itemsPerPage // 使用计算属性
-        var result: [LaunchpadItem] = []
-        result.reserveCapacity(items.count)
-        var index = 0
-        while index < items.count {
-            let end = min(index + itemsPerPage, items.count)
-            let pageSlice = Array(items[index..<end])
-            let nonEmpty = pageSlice.filter { if case .empty = $0 { return false } else { return true } }
-            let emptyCount = pageSlice.count - nonEmpty.count
-            
-            // 先添加非空项目，保持原有顺序
-            result.append(contentsOf: nonEmpty)
-            
-            // 再添加empty项目到页面末尾
-            if emptyCount > 0 {
-                var empties: [LaunchpadItem] = []
-                empties.reserveCapacity(emptyCount)
-                for _ in 0..<emptyCount { empties.append(.empty(UUID().uuidString)) }
-                result.append(contentsOf: empties)
-            }
-            
-            index = end
-        }
-        items = result
+        items = GridLayout.compacted(items)
         refreshFilteredItemsImmediately()
     }
 
-    // MARK: - 跨页拖拽：级联插入（满页则将最后一个推入下一页）
-    func moveItemAcrossPagesWithCascade(item: LaunchpadItem, to targetIndex: Int, using sourceItems: [LaunchpadItem]? = nil) {
-        let baseItems = sourceItems ?? items
-        guard baseItems.indices.contains(targetIndex) || targetIndex == baseItems.count else {
-            return
-        }
-        guard let source = baseItems.firstIndex(of: item) else { return }
-        var result = baseItems
-        // 源位置置空，保持长度
-        result[source] = .empty(UUID().uuidString)
-        // 执行级联插入
-        result = cascadeInsert(into: result, item: item, at: targetIndex)
-        items = result
+    /// 预览快照不写回。落地时按 ID 在最新布局内移动，避免覆盖拖动期间的扫描或文件夹更新。
+    @discardableResult
+    func moveItem(_ item: LaunchpadItem, to target: Int) -> Int? {
+        // 拖动中可以经过多张临时空页，落地时只需保留实际用到的那一页。
+        let base = target >= items.count ? GridLayout.appendingPage(to: items) : items
+        guard let moved = GridLayout.moving(item, to: min(target, base.count - 1), in: base) else { return nil }
+        items = moved
+        removeEmptyPages()
+        let destination = items.firstIndex(of: item)
+        if let destination { currentPage = destination / itemsPerPage }
         refreshFilteredItemsImmediately()
-        
-        // 每次拖拽结束后都进行压缩，确保每页的empty项目移动到页面末尾
-        let targetPage = targetIndex / itemsPerPage
-        let currentPages = (items.count + itemsPerPage - 1) / itemsPerPage
-        
-        if targetPage == currentPages - 1 {
-            // 拖拽到新页面，延迟压缩以确保应用位置稳定
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                self.compactItemsWithinPages()
-                self.refreshFilteredItemsImmediately()
-                self.triggerGridRefresh()
-            }
-        } else {
-            // 拖拽到现有页面，立即压缩
-            compactItemsWithinPages()
-            refreshFilteredItemsImmediately()
-        }
-        
-        // 触发网格视图刷新，确保界面立即更新
         triggerGridRefresh()
-        
         saveAllOrder()
+        return destination
     }
 
-    private func cascadeInsert(into array: [LaunchpadItem], item: LaunchpadItem, at targetIndex: Int) -> [LaunchpadItem] {
-        var result = array
-        let p = self.itemsPerPage // 使用计算属性
-
-        // 确保长度填充为整页，便于处理
-        if result.count % p != 0 {
-            let remain = p - (result.count % p)
-            for _ in 0..<remain { result.append(.empty(UUID().uuidString)) }
-        }
-
-        var currentPage = max(0, targetIndex / p)
-        var localIndex = max(0, min(targetIndex - currentPage * p, p - 1))
-        var carry: LaunchpadItem? = item
-
-        while let moving = carry {
-            let pageStart = currentPage * p
-            let pageEnd = pageStart + p
-            if result.count < pageEnd {
-                let need = pageEnd - result.count
-                for _ in 0..<need { result.append(.empty(UUID().uuidString)) }
-            }
-            var slice = Array(result[pageStart..<pageEnd])
-            
-            // 确保插入位置在有效范围内
-            let safeLocalIndex = max(0, min(localIndex, slice.count))
-            slice.insert(moving, at: safeLocalIndex)
-            
-            var spilled: LaunchpadItem? = nil
-            if slice.count > p {
-                spilled = slice.removeLast()
-            }
-            result.replaceSubrange(pageStart..<pageEnd, with: slice)
-            if let s = spilled, case .empty = s {
-                // 溢出为空：结束
-                carry = nil
-            } else if let s = spilled {
-                // 溢出非空：推到下一页页首
-                carry = s
-                currentPage += 1
-                localIndex = 0
-                // 若到最后超过长度，填充下一页
-                let nextEnd = (currentPage + 1) * p
-                if result.count < nextEnd {
-                    let need = nextEnd - result.count
-                    for _ in 0..<need { result.append(.empty(UUID().uuidString)) }
-                }
-            } else {
-                carry = nil
-            }
-        }
-        return result
+    func rebuildItems(preferredPage: Int? = nil) {
+        items = GridLayout.rebuilding(items, apps: apps, folders: folders,
+                                      hiddenPaths: hiddenAppPaths, preferredPage: preferredPage)
+        refreshFilteredItemsImmediately()
     }
-    
-    // 修改的 rebuildItems 函数
-    func rebuildItems() {
-        // 增加防抖和优化检查
-        let currentItemsCount = items.count
-        let appsInFolders: Set<AppInfo> = Set(folders.flatMap { $0.apps })
-        let folderById: [String: FolderInfo] = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
 
-        var newItems: [LaunchpadItem] = []
-        newItems.reserveCapacity(currentItemsCount + 10) // 预分配容量
-        var seenAppPaths = Set<String>()
-        var seenFolderIds = Set<String>()
-        seenAppPaths.reserveCapacity(apps.count)
-        seenFolderIds.reserveCapacity(folders.count)
-
-        for item in items {
-            switch item {
-            case .folder(let folder):
-                if let updated = folderById[folder.id] {
-                    newItems.append(.folder(updated))
-                    seenFolderIds.insert(updated.id)
-                }
-                // 若该文件夹已被删除，则跳过（不再保留）
-            case .app(let app):
-                // 如果 app 已进入某个文件夹，或已从磁盘删除，则从顶层移除；否则保留其原有位置
-                let existsInApps = self.apps.contains(where: { $0.url.path == app.url.path })
-                if existsInApps && !appsInFolders.contains(app) && !isAppHidden(path: app.url.path) {
-                    newItems.append(.app(app))
-                    seenAppPaths.insert(app.url.path)
-                } else {
-                    // 不存在（已删除）或已进入文件夹：保持空槽位，固定页边界
-                    newItems.append(.empty(UUID().uuidString))
-                }
-            case .empty(let token):
-                // 保留 empty 作为占位，维持每页独立
-                newItems.append(.empty(token))
-            }
-        }
-
-        // 追加遗漏的自由应用（未在顶层出现，但也不在任何文件夹中）
-        let missingFreeApps = apps.filter {
-            !appsInFolders.contains($0) && !seenAppPaths.contains($0.url.path) && !isAppHidden(path: $0.url.path)
-        }
-        newItems.append(contentsOf: missingFreeApps.map { .app($0) })
-
-        // 注意：不要自动把缺失的文件夹追加到末尾，
-        // 以免在加载持久化顺序后，因增量更新触发重建时把文件夹推到最后一页。
-
-        // 只有在实际变化时才更新items
-        if newItems.count != items.count || !newItems.elementsEqual(items, by: { $0.id == $1.id }) {
-            items = newItems
-            // 新增/替换 empty 后，将本页 empty 移到页尾
-            compactItemsWithinPages()
-        }
-    }
-    
     // MARK: - 持久化：每页独立排序（新）+ 兼容旧版
-    func loadAllOrder() {
-        guard let modelContext else {
-            return
-        }
-                
-        // 优先尝试从新的"页-槽位"模型读取
-        if loadOrderFromPageEntries(using: modelContext) {
-            return
-        }
-        
-        // 回退：旧版全局顺序模型
-        loadOrderFromLegacyTopItems(using: modelContext)
+    private struct LayoutSnapshot {
+        let items: [LaunchpadItem]
+        let folders: [FolderInfo]
     }
 
-    private func loadOrderFromPageEntries(using modelContext: ModelContext) -> Bool {
+    private enum LayoutFailure: LocalizedError {
+        case invalid
+
+        var errorDescription: String? {
+            NSLocalizedString("LayoutInvalid", value: "The layout is empty, damaged or incompatible.", comment: "")
+        }
+    }
+
+    private func reportLayoutError(_ operation: String, _ error: Error) {
+        let message = operation + "\n" + error.localizedDescription
+        if layoutError != message { layoutError = message }
+    }
+
+    @discardableResult
+    func loadAllOrder() -> Bool {
+        guard let modelContext else { return false }
+        // An unsuccessful save leaves the latest arrangement in memory. Never replace it
+        // with an older disk snapshot when the window is shown again.
+        guard !needsSaveRetry || saveAllOrder() else { return false }
         do {
-            let descriptor = FetchDescriptor<PageEntryData>(
-                sortBy: [SortDescriptor(\.pageIndex, order: .forward), SortDescriptor(\.position, order: .forward)]
-            )
-            let saved = try modelContext.fetch(descriptor)
-            guard !saved.isEmpty else { return false }
-
-            // 构建文件夹：按首次出现顺序
-            var folderMap: [String: FolderInfo] = [:]
-            var foldersInOrder: [FolderInfo] = []
-
-            // 先收集所有 folder 的 appPaths，避免重复构建
-            for row in saved where row.kind == "folder" {
-                guard let fid = row.folderId else { continue }
-                if folderMap[fid] != nil { continue }
-
-                let folderApps: [AppInfo] = row.appPaths.compactMap { path in
-                    if isAppHidden(path: path) { return nil }
-                    if let existing = apps.first(where: { $0.url.path == path }) {
-                        return existing
-                    }
-                    let url = URL(fileURLWithPath: path)
-                    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-                    return self.appInfo(from: url)
-                }
-                let folder = FolderInfo(id: fid, name: row.folderName ?? NSLocalizedString("Untitled", comment: "Untitled"), apps: folderApps, createdAt: row.createdAt)
-                folderMap[fid] = folder
-                foldersInOrder.append(folder)
-            }
-
-            let folderAppPathSet: Set<String> = Set(foldersInOrder.flatMap { $0.apps.map { $0.url.path } })
-
-            // 合成顶层 items（按页与位置的顺序；保留 empty 以维持每页独立槽位）
-            var combined: [LaunchpadItem] = []
-            combined.reserveCapacity(saved.count)
-            for row in saved {
-                switch row.kind {
-                case "folder":
-                    if let fid = row.folderId, let folder = folderMap[fid] {
-                        combined.append(.folder(folder))
-                    }
-                case "app":
-                    if let path = row.appPath, !folderAppPathSet.contains(path), !isAppHidden(path: path) {
-                        if let existing = apps.first(where: { $0.url.path == path }) {
-                            combined.append(.app(existing))
-                        } else {
-                            let url = URL(fileURLWithPath: path)
-                            if FileManager.default.fileExists(atPath: url.path) {
-                                combined.append(.app(self.appInfo(from: url)))
-                            } else {
-                                // 应用已缺失：保留空槽位，避免跨页回填
-                                combined.append(.empty(row.slotId))
-                            }
-                        }
-                    } else {
-                        // 数据不完整：保留空槽位
-                        combined.append(.empty(row.slotId))
-                    }
-                case "empty":
-                    combined.append(.empty(row.slotId))
-                default:
-                    break
-                }
-            }
-
-            self.folders = foldersInOrder
-            if !combined.isEmpty {
-                self.items = combined
-                // 载入后对每页进行 empty 压缩到页尾
-                self.compactItemsWithinPages()
-                // 如果应用列表为空，从持久化数据中恢复应用列表
-                if self.apps.isEmpty {
-                    let freeApps: [AppInfo] = combined.compactMap {
-                        if case let .app(a) = $0, !self.isAppHidden(path: a.url.path) { return a }
-                        return nil
-                    }
-                    self.apps = freeApps
-                }
-            }
-            self.hasAppliedOrderFromStore = true
+            let snapshot = try readLayout(from: modelContext)
+            hasAppliedOrderFromStore = true
+            if let snapshot { applyLoadedOrder(snapshot) }
+            if layoutError != nil { layoutError = nil }
             return true
         } catch {
+            // A read error is different from a successful fetch of a brand-new empty store.
+            // The scan, window-hide and debounce paths all pass through saveAllOrder.
+            hasAppliedOrderFromStore = false
+            reportLayoutError(NSLocalizedString("LayoutReadFailed", value: "Cannot read the layout. Saving is paused.", comment: ""), error)
             return false
         }
     }
 
-    private func loadOrderFromLegacyTopItems(using modelContext: ModelContext) {
+    /// Materialize values only. A backup's SwiftData objects never enter the live context.
+    private func readLayout(from context: ModelContext, importing: Bool = false) throws -> LayoutSnapshot? {
+        let pages = try context.fetch(FetchDescriptor<PageEntryData>(
+            sortBy: [SortDescriptor(\.pageIndex), SortDescriptor(\.position)]
+        ))
+        let knownApps = (apps + folders.flatMap(\.apps)).firstByID
+        let unavailable = importing ? Set<String>() : unavailableCustomRoots
+        var slots: [LaunchpadItem] = []
+        var loadedFolders: [FolderInfo] = []
+        var folderIDs = Set<String>()
+
+        func resolve(_ path: String) -> AppInfo? {
+            guard !isAppHidden(path: path) else { return nil }
+            if let known = knownApps[path] { return known }
+            let url = URL(fileURLWithPath: path)
+            guard Self.isUnavailable(url.path, in: unavailable) || FileManager.default.fileExists(atPath: url.path) else { return nil }
+            return appInfo(from: url)
+        }
+
+        func append(kind: String, slot: String, path: String?, folderID: String?, name: String?,
+                    members: [String], created: Date) throws {
+            switch kind {
+            case "app":
+                guard let path, path.hasPrefix("/") else { throw LayoutFailure.invalid }
+                slots.append(resolve(path).map(LaunchpadItem.app) ?? .empty(slot))
+            case "folder":
+                guard let folderID, !folderID.isEmpty, members.allSatisfy({ $0.hasPrefix("/") }) else {
+                    throw LayoutFailure.invalid
+                }
+                guard folderIDs.insert(folderID).inserted else {
+                    slots.append(.empty(slot))
+                    return
+                }
+                let folder = FolderInfo(id: folderID, name: name ?? NSLocalizedString("Untitled", comment: "Untitled"),
+                                        apps: members.compactMap(resolve).uniqueByID(), createdAt: created)
+                loadedFolders.append(folder)
+                slots.append(.folder(folder))
+            case "empty":
+                slots.append(.empty(slot))
+            default:
+                throw LayoutFailure.invalid
+            }
+        }
+
+        if pages.isEmpty {
+            // Only an empty page table may fall back to the legacy global order.
+            let legacy = try context.fetch(FetchDescriptor<TopItemData>(sortBy: [SortDescriptor(\.orderIndex)]))
+            guard !legacy.isEmpty else { return nil }
+            for row in legacy {
+                try append(kind: row.kind, slot: row.id, path: row.appPath, folderID: row.id,
+                           name: row.folderName, members: row.appPaths, created: row.createdAt)
+            }
+            if !importing {
+                let placed = Set(loadedFolders.flatMap(\.apps) + slots.compactMap(\.appInfoIfApp))
+                slots += apps.filter { !placed.contains($0) && !isAppHidden(path: $0.id) }.map(LaunchpadItem.app)
+            }
+        } else {
+            for (index, row) in pages.enumerated() {
+                guard row.pageIndex == index / itemsPerPage, row.position == index % itemsPerPage else {
+                    throw LayoutFailure.invalid
+                }
+                try append(kind: row.kind, slot: row.slotId, path: row.appPath, folderID: row.folderId,
+                           name: row.folderName, members: row.appPaths, created: row.createdAt)
+            }
+        }
+        return LayoutSnapshot(items: GridLayout.compacted(GridLayout.uniqueSlots(slots)), folders: loadedFolders)
+    }
+
+    private func applyLoadedOrder(_ snapshot: LayoutSnapshot) {
+        folders = snapshot.folders
+        items = snapshot.items
+        if apps.isEmpty { apps = snapshot.items.compactMap(\.appInfoIfApp) }
+        refreshFilteredItemsImmediately()
+    }
+
+    /// Import into the open store in one save. The visible layout changes only after
+    /// success, leaving both the original backup and the current store intact on error.
+    @discardableResult
+    func importLayout(from source: ModelContext) -> Bool {
+        guard let modelContext, hasAppliedOrderFromStore else { return false }
         do {
-            let descriptor = FetchDescriptor<TopItemData>(sortBy: [SortDescriptor(\.orderIndex, order: .forward)])
-            let saved = try modelContext.fetch(descriptor)
-            guard !saved.isEmpty else { return }
-
-            var folderMap: [String: FolderInfo] = [:]
-            var foldersInOrder: [FolderInfo] = []
-            let folderAppPathSet: Set<String> = Set(saved.filter { $0.kind == "folder" }.flatMap { $0.appPaths })
-            for row in saved where row.kind == "folder" {
-                let folderApps: [AppInfo] = row.appPaths.compactMap { path in
-                    if isAppHidden(path: path) { return nil }
-                    if let existing = apps.first(where: { $0.url.path == path }) { return existing }
-                    let url = URL(fileURLWithPath: path)
-                    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-                    return self.appInfo(from: url)
-                }
-                let folder = FolderInfo(id: row.id, name: row.folderName ?? NSLocalizedString("Untitled", comment: "Untitled"), apps: folderApps, createdAt: row.createdAt)
-                folderMap[row.id] = folder
-                foldersInOrder.append(folder)
-            }
-
-            var combined: [LaunchpadItem] = []
-            for row in saved.sorted(by: { $0.orderIndex < $1.orderIndex }) {
-                switch row.kind {
-                case "folder":
-                    if let folder = folderMap[row.id] {
-                        combined.append(.folder(folder))
-                    } else {
-                        // 旧数据中指向的文件夹不存在时，保留空槽位
-                        combined.append(.empty(row.id))
-                    }
-                case "empty":
-                    combined.append(.empty(row.id))
-                case "app":
-                    if let path = row.appPath {
-                        if folderAppPathSet.contains(path) {
-                            // 已在文件夹中：保留空槽位
-                            combined.append(.empty(row.id))
-                        } else if isAppHidden(path: path) {
-                            combined.append(.empty(row.id))
-                        } else if let existing = apps.first(where: { $0.url.path == path }) {
-                            combined.append(.app(existing))
-                        } else {
-                            let url = URL(fileURLWithPath: path)
-                            if FileManager.default.fileExists(atPath: url.path) {
-                                combined.append(.app(self.appInfo(from: url)))
-                            } else {
-                                // 应用缺失：保留空槽位
-                                combined.append(.empty(row.id))
-                            }
-                        }
-                    } else {
-                        // 无有效路径：保留空槽位
-                        combined.append(.empty(row.id))
-                    }
-                default:
-                    // 未知类型：保留空槽位
-                    combined.append(.empty(row.id))
-                }
-            }
-
-            let appsInFolders = Set(foldersInOrder.flatMap { $0.apps })
-            let appsInCombined: Set<AppInfo> = Set(combined.compactMap { if case let .app(a) = $0 { return a } else { return nil } })
-            let missingFreeApps = apps
-                .filter { !appsInFolders.contains($0) && !appsInCombined.contains($0) && !isAppHidden(path: $0.url.path) }
-                .map { LaunchpadItem.app($0) }
-            combined.append(contentsOf: missingFreeApps)
-
-            self.folders = foldersInOrder
-            if !combined.isEmpty {
-                self.items = combined
-                // 载入后对每页进行 empty 压缩到页尾
-                self.compactItemsWithinPages()
-                // 如果应用列表为空，从持久化数据中恢复应用列表
-                if self.apps.isEmpty {
-                    let freeAppsAfterLoad: [AppInfo] = combined.compactMap {
-                        if case let .app(a) = $0, !self.isAppHidden(path: a.url.path) { return a }
-                        return nil
-                    }
-                    self.apps = freeAppsAfterLoad
-                }
-            }
-            self.hasAppliedOrderFromStore = true
+            guard source !== modelContext, let snapshot = try readLayout(from: source, importing: true),
+                  snapshot.items.contains(where: { $0.appInfoIfApp != nil }) ||
+                  snapshot.folders.contains(where: { !$0.apps.isEmpty }) else { throw LayoutFailure.invalid }
+            let inventory = (apps + folders.flatMap(\.apps) + snapshot.items.compactMap(\.appInfoIfApp)).uniqueByID()
+            let imported = GridLayout.rebuilding(snapshot.items, apps: inventory, folders: snapshot.folders,
+                                                  hiddenPaths: hiddenAppPaths)
+            try writeLayout(imported, to: modelContext)
+            needsSaveRetry = false
+            layoutError = nil
+            apps = inventory
+            openFolder = nil
+            searchText = ""
+            currentPage = 0
+            applyLoadedOrder(LayoutSnapshot(items: imported, folders: snapshot.folders))
+            triggerFolderUpdate()
+            triggerGridRefresh()
+            return true
         } catch {
-            // ignore
+            reportLayoutError(NSLocalizedString("LayoutImportFailed", value: "Import failed. The current layout is unchanged.", comment: ""), error)
+            return false
         }
     }
 
-    func saveAllOrder() {
-        guard let modelContext else {
-            return
-        }
-        guard !items.isEmpty else {
-            return
-        }
-        
-        // 写入新模型：按页-槽位
+    @discardableResult
+    func saveAllOrder() -> Bool {
+        guard let modelContext, hasAppliedOrderFromStore else { return false }
+        guard !items.isEmpty else { return !needsSaveRetry }
         do {
-            let existing = try modelContext.fetch(FetchDescriptor<PageEntryData>())
-            for row in existing { modelContext.delete(row) }
-
-            // 构建 folders 查找表
-            let folderById: [String: FolderInfo] = Dictionary(uniqueKeysWithValues: folders.map { ($0.id, $0) })
-            let itemsPerPage = self.itemsPerPage // 使用计算属性
-
-            for (idx, item) in items.enumerated() {
-                let pageIndex = idx / itemsPerPage
-                let position = idx % itemsPerPage
-                let slotId = "page-\(pageIndex)-pos-\(position)"
-                switch item {
-                case .folder(let folder):
-                    let authoritativeFolder = folderById[folder.id] ?? folder
-                    let row = PageEntryData(
-                        slotId: slotId,
-                        pageIndex: pageIndex,
-                        position: position,
-                        kind: "folder",
-                        folderId: authoritativeFolder.id,
-                        folderName: authoritativeFolder.name,
-                        appPaths: authoritativeFolder.apps.map { $0.url.path }
-                    )
-                    modelContext.insert(row)
-                case .app(let app):
-                    let row = PageEntryData(
-                        slotId: slotId,
-                        pageIndex: pageIndex,
-                        position: position,
-                        kind: "app",
-                        appPath: app.url.path
-                    )
-                    modelContext.insert(row)
-                case .empty:
-                    let row = PageEntryData(
-                        slotId: slotId,
-                        pageIndex: pageIndex,
-                        position: position,
-                        kind: "empty"
-                    )
-                    modelContext.insert(row)
+            let folderByID = folders.firstByID
+            let slots = items.map { item -> LaunchpadItem in
+                if case .folder(let folder) = item, let current = folderByID[folder.id] {
+                    return .folder(current)
                 }
+                return item
             }
-            try modelContext.save()
-            
-            // 清理旧版表，避免占用空间（忽略错误）
-            do {
-                let legacy = try modelContext.fetch(FetchDescriptor<TopItemData>())
-                for row in legacy { modelContext.delete(row) }
-                try? modelContext.save()
-            } catch { }
+            try writeLayout(slots, to: modelContext)
+            needsSaveRetry = false
+            if layoutError != nil { layoutError = nil }
+            return true
         } catch {
+            needsSaveRetry = true
+            reportLayoutError(NSLocalizedString("LayoutSaveFailed", value: "Cannot save the layout. Check disk space and permissions.", comment: ""), error)
+            return false
+        }
+    }
+
+    private func writeLayout(_ slots: [LaunchpadItem], to context: ModelContext) throws {
+        do {
+            let existing = try context.fetch(FetchDescriptor<PageEntryData>())
+            var bySlot = Dictionary(existing.map { ($0.slotId, $0) }, uniquingKeysWith: { first, _ in first })
+            // Reuse slot keys. Migrate the legacy rows in the same atomic save as the new layout.
+            for (index, item) in GridLayout.uniqueSlots(slots).enumerated() {
+                let pageIndex = index / itemsPerPage
+                let position = index % itemsPerPage
+                let slotID = "page-\(pageIndex)-pos-\(position)"
+                let row: PageEntryData
+                if let existingRow = bySlot.removeValue(forKey: slotID) {
+                    row = existingRow
+                } else {
+                    row = PageEntryData(slotId: slotID, pageIndex: pageIndex, position: position, kind: "empty")
+                    context.insert(row)
+                }
+                row.update(item, pageIndex: pageIndex, position: position)
+            }
+            for row in bySlot.values { context.delete(row) }
+            for row in try context.fetch(FetchDescriptor<TopItemData>()) { context.delete(row) }
+            if context.hasChanges { try context.save() }
+        } catch {
+            context.rollback()
+            throw error
         }
     }
 
@@ -2129,103 +1447,6 @@ final class AppStore: ObservableObject {
         DispatchQueue.main.async(execute: work)
     }
     
-    
-    // 清除所有持久化的排序和文件夹数据
-    private func clearAllPersistedData() {
-        guard let modelContext else { return }
-        
-        do {
-            // 清除新的页-槽位数据
-            let pageEntries = try modelContext.fetch(FetchDescriptor<PageEntryData>())
-            for entry in pageEntries {
-                modelContext.delete(entry)
-            }
-            
-            // 清除旧版的全局顺序数据
-            let legacyEntries = try modelContext.fetch(FetchDescriptor<TopItemData>())
-            for entry in legacyEntries {
-                modelContext.delete(entry)
-            }
-            
-            // 保存更改
-            try modelContext.save()
-        } catch {
-            // 忽略错误，确保重置流程继续进行
-        }
-    }
-
-    // MARK: - 拖拽时自动创建新页
-    private var pendingNewPage: (pageIndex: Int, itemCount: Int)? = nil
-    
-    func createNewPageForDrag() -> Bool {
-        // 同一次拖拽未落地前，避免重复创建空白页
-        if let pending = pendingNewPage {
-            let pageStart = pending.pageIndex * pending.itemCount
-            let pageEnd = min(pageStart + pending.itemCount, items.count)
-            if pageStart < items.count {
-                let pageSlice = Array(items[pageStart..<pageEnd])
-                let hasNonEmptyItems = pageSlice.contains { item in
-                    if case .empty = item { return false } else { return true }
-                }
-                if !hasNonEmptyItems {
-                    // 已经翻到该 pending 空页后，允许继续向后创建新页，
-                    // 否则会出现“同一次拖拽翻了几页后无法继续翻页”。
-                    if currentPage < pending.pageIndex {
-                        return false
-                    }
-                }
-            }
-            pendingNewPage = nil
-        }
-
-        let itemsPerPage = self.itemsPerPage
-        let currentPages = (items.count + itemsPerPage - 1) / itemsPerPage
-        let newPageIndex = currentPages
-        
-        // 为新页一次性追加 empty 占位符，避免多次发布导致卡顿
-        var expandedItems = items
-        expandedItems.reserveCapacity(items.count + itemsPerPage)
-        for _ in 0..<itemsPerPage {
-            expandedItems.append(.empty(UUID().uuidString))
-        }
-        items = expandedItems
-        
-        // 记录待处理的新页信息
-        pendingNewPage = (pageIndex: newPageIndex, itemCount: itemsPerPage)
-        
-        // 触发网格视图刷新
-        triggerGridRefresh()
-        
-        return true
-    }
-    
-    func cleanupUnusedNewPage() {
-        guard let pending = pendingNewPage else { return }
-        
-        // 检查新页是否被使用（是否有非empty项目）
-        let pageStart = pending.pageIndex * pending.itemCount
-        let pageEnd = min(pageStart + pending.itemCount, items.count)
-        
-        if pageStart < items.count {
-            let pageSlice = Array(items[pageStart..<pageEnd])
-            let hasNonEmptyItems = pageSlice.contains { item in
-                if case .empty = item { return false } else { return true }
-            }
-            
-            if !hasNonEmptyItems {
-                // 新页没有被使用，删除它
-                items.removeSubrange(pageStart..<pageEnd)
-                refreshFilteredItemsImmediately()
-                
-                // 触发网格视图刷新
-                triggerGridRefresh()
-            }
-        }
-        
-        // 清除待处理信息
-        pendingNewPage = nil
-    }
-
     // MARK: - 自动删除空白页面
     /// 自动删除空白页面：删除全部都是empty填充的页面
     func removeEmptyPages() {
@@ -2272,7 +1493,7 @@ final class AppStore: ObservableObject {
     /// 清理空文件夹：移除没有任何应用的文件夹，并同步更新 items
     func pruneEmptyFolders() {
         // 在拖拽接力过程中避免改动布局，防止外部网格位置异常
-        let currentEventType = NSApp.currentEvent?.type
+        let currentEventType = NSApp?.currentEvent?.type
         let isDraggingNow = (currentEventType == .leftMouseDragged)
         let isHandoffDrag = isDraggingNow || handoffDraggingApp != nil || handoffDragScreenLocation != nil
         if isHandoffDrag { return }
@@ -2492,7 +1713,7 @@ final class AppStore: ObservableObject {
         }
         
         // 构建应用路径到应用对象的映射
-        let appPathMap = Dictionary(uniqueKeysWithValues: apps.map { ($0.url.path, $0) })
+        let appPathMap = apps.firstByID
         
         // 重建items数组
         var newItems: [LaunchpadItem] = []
@@ -2505,7 +1726,7 @@ final class AppStore: ObservableObject {
             
             switch kind {
             case "应用":
-                if let path = pageData["path"] as? String,
+                if let path = pageData["path"] as? String, !isAppHidden(path: path),
                    let app = appPathMap[path] {
                     newItems.append(.app(app))
                 } else {
@@ -2529,8 +1750,8 @@ final class AppStore: ObservableObject {
                             return app
                         }
                         return nil
-                    }
-                    
+                    }.uniqueByID()
+
                     if !folderAppsList.isEmpty {
                         // 尝试从现有文件夹中查找匹配的，保持ID一致
                         let existingFolder = self.folders.first { existingFolder in
@@ -2559,8 +1780,8 @@ final class AppStore: ObservableObject {
                     // 兼容旧版本：只有应用名称，没有路径信息
                     let folderAppsList = folderApps.compactMap { appName in
                         apps.first { $0.name == appName }
-                    }
-                    
+                    }.uniqueByID()
+
                     if !folderAppsList.isEmpty {
                         // 尝试从现有文件夹中查找匹配的，保持ID一致
                         let existingFolder = self.folders.first { existingFolder in
@@ -2650,8 +1871,9 @@ final class AppStore: ObservableObject {
         DispatchQueue.main.async {
             
             // 设置新的数据
-            self.folders = importedFolders
-            self.items = newItems
+            self.folders = importedFolders.uniqueByID()
+            self.items = GridLayout.uniqueSlots(newItems)
+            self.refreshFilteredItemsImmediately()
             
             
             // 强制触发界面更新

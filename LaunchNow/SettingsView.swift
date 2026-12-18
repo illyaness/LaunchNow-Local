@@ -12,12 +12,11 @@ struct SettingsView: View {
     @State private var pendingHiddenSelections: Set<String> = []
 
     var body: some View {
-        let hidableApps = appStore.hidableApps(searchText: hideAppSearchText)
-        let hiddenApps = hidableApps.filter { appStore.isAppHidden(path: $0.url.path) }
-        let addableApps = hidableApps.filter { !appStore.isAppHidden(path: $0.url.path) }
+        let availableHeight = max(320, (NSScreen.main?.visibleFrame.height ?? 800) - 160)
+        let content = settingsContent
         VStack {
             HStack(alignment: .firstTextBaseline) {
-                Text("LaunchNow")
+                Text("LaunchNow Local")
                     .font(.title)
                 Text("v\(getVersion())")
                     .font(.footnote)
@@ -31,9 +30,29 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding()
-            
-            
+            .padding(.horizontal)
+
+            ViewThatFits(in: .vertical) {
+                content
+                ScrollView { content }
+                    .frame(idealHeight: availableHeight)
+            }
+            .frame(minWidth: 460, maxHeight: availableHeight)
+        }
+        .padding()
+    }
+
+    private var settingsContent: some View {
+        let hidableApps = appStore.hidableApps(searchText: hideAppSearchText)
+        let hiddenApps = hidableApps.filter { appStore.isAppHidden(path: $0.url.path) }
+        let addableApps = hidableApps.filter { !appStore.isAppHidden(path: $0.url.path) }
+        return VStack {
+            if let message = appStore.layoutError {
+                Label(message, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 440, alignment: .leading)
+            }
             VStack {
                 HStack {
                     Text(NSLocalizedString("Style", comment: "Classic Launchpad (Fullscreen)"))
@@ -81,6 +100,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                dragControls
                 HStack {
                     Text(NSLocalizedString("IconSize", comment: "Icon size"))
                     VStack {
@@ -428,7 +448,7 @@ struct SettingsView: View {
                 }
                                 
                 Button {
-                    exit(0)
+                    NSApp.terminate(nil)
                 } label: {
                     Label(NSLocalizedString("Quit", comment: "Quit"), systemImage: "xmark.circle")
                         .foregroundStyle(Color.red)
@@ -438,107 +458,108 @@ struct SettingsView: View {
             .padding(.bottom)
 
         }
-        .padding()
     }
-    
+
+    private var dragControls: some View {
+        let speed = appStore.dragAnimationSpeed.formatted(.number.precision(.fractionLength(0...2))) + "×"
+        let delay = Measurement(value: appStore.reorderDelay, unit: UnitDuration.seconds)
+            .formatted(.measurement(width: .abbreviated, usage: .asProvided,
+                                    numberFormatStyle: .number.precision(.fractionLength(1))))
+        return Grid(alignment: .leading) {
+            dragSlider(NSLocalizedString("DragAnimationSpeed", comment: "Drag animation speed"),
+                       value: $appStore.dragAnimationSpeed, range: DragSettings.speedRange,
+                       step: 0.25, display: speed)
+            dragSlider(NSLocalizedString("ReorderDelay", comment: "Wait before icons move aside"),
+                       value: $appStore.reorderDelay, range: DragSettings.delayRange,
+                       step: 0.1, display: delay)
+        }
+    }
+
+    private func dragSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>,
+                            step: Double, display: String) -> some View {
+        GridRow {
+            Text(title)
+                .fixedSize(horizontal: false, vertical: true)
+            Slider(value: value, in: range, step: step)
+                .frame(minWidth: 120)
+                .accessibilityLabel(Text(title))
+                .accessibilityValue(Text(display))
+            Text(display)
+                .monospacedDigit()
+                .frame(minWidth: 56, alignment: .trailing)
+                .fixedSize()
+                .accessibilityHidden(true)
+        }
+    }
+
     func getVersion() -> String {
             return Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
     }
 
-    // MARK: - Export / Import Application Support Data
-    private func supportDirectoryURL() throws -> URL {
-        let fm = FileManager.default
-        let appSupport = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let dir = appSupport.appendingPathComponent("LaunchNow", isDirectory: true)
-        if !fm.fileExists(atPath: dir.path) {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    // MARK: - Layout snapshots
+    private func showTransferError(_ text: String) {
+        let alert = NSAlert()
+        alert.messageText = "LaunchNow Local"
+        alert.informativeText = text
+        alert.runModal()
+    }
+
+    private func chooseFolder(export: Bool) -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = export
+        panel.allowsMultipleSelection = false
+        panel.prompt = NSLocalizedString(export ? "Export" : "Import", comment: "")
+        panel.message = export
+            ? NSLocalizedString("ChooseExport", value: "Choose a folder for a new layout backup.", comment: "")
+            : NSLocalizedString("ChooseImport", value: "Choose an exported folder containing Data.store.", comment: "")
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    private func saveCurrentLayout() -> Bool {
+        guard appStore.saveAllOrder() else {
+            showTransferError(appStore.layoutError ?? NSLocalizedString("LayoutSaveFailed", value: "Cannot save the layout.", comment: ""))
+            return false
         }
-        return dir
+        return true
     }
 
     private func exportDataFolder() {
+        guard let parent = chooseFolder(export: true), saveCurrentLayout() else { return }
         do {
-            let sourceDir = try supportDirectoryURL()
-            let panel = NSOpenPanel()
-            panel.canChooseFiles = false
-            panel.canChooseDirectories = true
-            panel.canCreateDirectories = true
-            panel.allowsMultipleSelection = false
-            panel.prompt = "Choose"
-            panel.message = "Choose a destination folder to export LaunchNow data"
-            if panel.runModal() == .OK, let destParent = panel.url {
-                let formatter = DateFormatter()
-                formatter.dateFormat = "yyyyMMdd_HHmmss"
-                let folderName = "LaunchNow_Export_" + formatter.string(from: Date())
-                let destDir = destParent.appendingPathComponent(folderName, isDirectory: true)
-                try copyDirectory(from: sourceDir, to: destDir)
-            }
+            let source = try LayoutStorage.directory().appendingPathComponent("Data.store")
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyyMMdd_HHmmss_SSS"
+            let output = parent.appendingPathComponent("LaunchNow_Export_" + formatter.string(from: Date()), isDirectory: true)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+            try LayoutStorage.backupStore(from: source, to: output.appendingPathComponent("Data.store"))
+            NSWorkspace.shared.activateFileViewerSelecting([output])
         } catch {
-            // 忽略错误或可在此添加用户提示
+            showTransferError(error.localizedDescription)
         }
     }
 
     private func importDataFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Import"
-        panel.message = "Choose a folder previously exported from LaunchNow"
-        if panel.runModal() == .OK, let srcDir = panel.url {
-            do {
-                // 验证是否为有效的排序数据目录
-                guard isValidExportFolder(srcDir) else { return }
-                let destDir = try supportDirectoryURL()
-                // 若用户选的就是目标目录，跳过
-                if srcDir.standardizedFileURL == destDir.standardizedFileURL { return }
-                try replaceDirectory(with: srcDir, at: destDir)
-                // 导入完成后加载并刷新
-                appStore.applyOrderAndFolders()
-                appStore.refresh()
-            } catch {
-                // 忽略错误或可在此添加用户提示
-            }
-        }
-    }
-
-    private func copyDirectory(from src: URL, to dst: URL) throws {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: dst.path) {
-            try fm.removeItem(at: dst)
-        }
-        try fm.copyItem(at: src, to: dst)
-    }
-
-    private func replaceDirectory(with src: URL, at dst: URL) throws {
-        let fm = FileManager.default
-        // 确保父目录存在
-        let parent = dst.deletingLastPathComponent()
-        if !fm.fileExists(atPath: parent.path) {
-            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-        }
-        if fm.fileExists(atPath: dst.path) {
-            try fm.removeItem(at: dst)
-        }
-        try fm.copyItem(at: src, to: dst)
-    }
-
-    private func isValidExportFolder(_ folder: URL) -> Bool {
-        let fm = FileManager.default
-        let storeURL = folder.appendingPathComponent("Data.store")
-        guard fm.fileExists(atPath: storeURL.path) else { return false }
-        // 尝试打开该库并检查是否有排序数据
+        guard let source = chooseFolder(export: false) else { return }
         do {
-            let config = ModelConfiguration(url: storeURL)
-            let container = try ModelContainer(for: TopItemData.self, PageEntryData.self, configurations: config)
-            let ctx = container.mainContext
-            let pageEntries = try ctx.fetch(FetchDescriptor<PageEntryData>())
-            if !pageEntries.isEmpty { return true }
-            let legacyEntries = try ctx.fetch(FetchDescriptor<TopItemData>())
-            return !legacyEntries.isEmpty
+            let directory = try LayoutStorage.directory()
+            guard source.resolvingSymlinksInPath().standardizedFileURL != directory.resolvingSymlinksInPath().standardizedFileURL else { return }
+            let manager = FileManager.default
+            let scratch = manager.temporaryDirectory.appendingPathComponent("LaunchNow-import-" + UUID().uuidString)
+            try manager.createDirectory(at: scratch, withIntermediateDirectories: false)
+            defer { try? manager.removeItem(at: scratch) }
+            // 打开副本以免 SwiftData 更改用户提供的备份，绝不替换正在使用的目录。
+            let url = scratch.appendingPathComponent("Data.store")
+            try LayoutStorage.backupStore(from: source.appendingPathComponent("Data.store"), to: url)
+            let backup = try ModelContainer(for: TopItemData.self, PageEntryData.self,
+                                            configurations: ModelConfiguration(url: url))
+            guard saveCurrentLayout() else { return }
+            if !appStore.importLayout(from: backup.mainContext) {
+                showTransferError(appStore.layoutError ?? NSLocalizedString("LayoutInvalid", value: "Invalid layout.", comment: ""))
+            }
         } catch {
-            return false
+            showTransferError(error.localizedDescription)
         }
     }
 }

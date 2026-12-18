@@ -1,20 +1,6 @@
 import SwiftUI
 import AppKit
 
-private enum FolderVisualSlot: Identifiable, Equatable {
-    case app(AppInfo)
-    case placeholder(String)
-
-    var id: String {
-        switch self {
-        case .app(let app):
-            return "app_\(app.id)"
-        case .placeholder(let token):
-            return "placeholder_\(token)"
-        }
-    }
-}
-
 struct FolderView: View {
     @ObservedObject var appStore: AppStore
     @Binding var folder: FolderInfo
@@ -33,15 +19,14 @@ struct FolderView: View {
     // 拖拽相关状态
     @State private var draggingApp: AppInfo? = nil
     @State private var dragPreviewPosition: CGPoint = .zero
+    @State private var dropTravel: CGSize = .zero
     @State private var dragPreviewScale: CGFloat = 1.2
-    @State private var dragPreviewOpacity: Double = 1.0
     @State private var isSettlingDrop: Bool = false
     @State private var pendingDropIndex: Int? = nil
     @State private var dragSourceApps: [AppInfo]? = nil
     @State private var scrollOffsetY: CGFloat = 0
     @State private var outOfBoundsBeganAt: Date? = nil
     @State private var hasHandedOffDrag: Bool = false
-    @State private var lastDroppedAppID: String? = nil
     @State private var isScrolling: Bool = false
     @State private var lastScrollMark: Date = .distantPast
     @State private var isDraggingActive: Bool = false
@@ -69,31 +54,18 @@ struct FolderView: View {
     private let gridPadding: CGFloat = 16
     private let titlePadding: CGFloat = 16
 
-    private var visualApps: [AppInfo] {
-        visualAppSlots.compactMap {
-            if case .app(let app) = $0 { return app }
-            return nil
-        }
+    // 拖动的单元保持原来的身份并隐藏，预览与落地使用相同的插入位置。
+    private func orderedApps(_ apps: [AppInfo], moving app: AppInfo?, to index: Int?) -> [AppInfo] {
+        guard let app, let index, let source = apps.firstIndex(of: app) else { return apps }
+        var result = apps
+        let moving = result.remove(at: source)
+        result.insert(moving, at: min(max(0, index), result.count))
+        return result
     }
 
-    private var visualAppSlots: [FolderVisualSlot] {
-        let sourceApps = dragSourceApps ?? folder.apps
-        guard let dragging = draggingApp, let pending = pendingDropIndex else {
-            return sourceApps.map(FolderVisualSlot.app)
-        }
-        var slots = sourceApps.map(FolderVisualSlot.app)
-        if let from = slots.firstIndex(where: {
-            if case .app(let app) = $0 {
-                return app == dragging
-            }
-            return false
-        }) {
-            slots.remove(at: from)
-            let insertIndex = pending
-            let clamped = min(max(0, insertIndex), slots.count)
-            slots.insert(.placeholder(dragging.id), at: clamped)
-        }
-        return slots
+    private var visualApps: [AppInfo] {
+        if isSettlingDrop { return folder.apps }
+        return orderedApps(dragSourceApps ?? folder.apps, moving: draggingApp, to: pendingDropIndex)
     }
     
     var body: some View {
@@ -143,7 +115,7 @@ struct FolderView: View {
             // deferGridUntilOpened 由外层 LaunchpadView 的 isFolderContentReady 控制
             // 不再在 onAppear 中自动设置为 false，避免图标未加载完成就显示网格
         }
-        .onChange(of: isTextFieldFocused) { focused in
+        .onChange(of: isTextFieldFocused) { _, focused in
             if !focused && isEditingName {
                 finishEditing()
             }
@@ -214,44 +186,34 @@ struct FolderView: View {
     private func appGridSection(geometry geo: GeometryProxy) -> some View {
         // 固定为 6 列
         let desiredColumns = 6
-        let computedIconBase = min(
-            computeColumnWidth(containerWidth: geo.size.width, columns: desiredColumns),
-            computeAppHeight(containerHeight: geo.size.height, columns: desiredColumns)
-        ) * 0.75
-        let iconSize: CGFloat = preferredIconSize ?? (computedIconBase * CGFloat(max(0.4, min(appStore.iconScale, 1.6))))
-        // 使用自适应列数重新计算尺寸
         let recomputedColumnWidth = computeColumnWidth(containerWidth: geo.size.width, columns: desiredColumns)
         let recomputedAppHeight = computeAppHeight(containerHeight: geo.size.height, columns: desiredColumns)
-        // 保障单元格至少能容纳传入的图标尺寸与标签区域
-        let columnWidth = max(recomputedColumnWidth, iconSize)
+        let computedIconBase = min(recomputedColumnWidth, recomputedAppHeight) * 0.75
+        let iconSize: CGFloat = preferredIconSize ?? (computedIconBase * CGFloat(max(0.4, min(appStore.iconScale, 1.6))))
+        // LazyVGrid 的可用宽度不含两侧内边距。命中与吸附必须按实际列宽计算。
+        let usableWidth = geo.size.width - 2 * gridPadding - spacing * CGFloat(desiredColumns - 1)
+        let columnWidth = max(10, usableWidth / CGFloat(desiredColumns))
         let appHeight = max(recomputedAppHeight, iconSize + 32)
-        let labelWidth: CGFloat = columnWidth * 0.9
-        let slots = visualAppSlots
+        let labelWidth = max(recomputedColumnWidth, iconSize) * 0.9
+        let apps = visualApps
 
         ZStack(alignment: .topLeading) {
             ScrollView {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: spacing), count: desiredColumns), spacing: spacing) {
-                    ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
-                        if case .app(let app) = slot {
-                            // 计算实际的应用索引（排除占位符）
-                            let actualAppIndex = slots.prefix(index).filter { sl in
-                                if case .app = sl { return true }
-                                return false
-                            }.count
-                            appDraggable(
-                                app: app,
-                                containerSize: geo.size,
-                                columnWidth: columnWidth,
-                                appHeight: appHeight,
-                                iconSize: iconSize,
-                                labelWidth: labelWidth,
-                                isSelected: isKeyboardNavigationActive && actualAppIndex == selectedIndex
-                            )
-                        } else {
-                            Rectangle()
-                                .fill(Color.clear)
-                                .frame(height: appHeight)
-                        }
+                    ForEach(Array(apps.enumerated()), id: \.element.id) { index, app in
+                        appDraggable(
+                            app: app,
+                            appHeight: appHeight,
+                            iconSize: iconSize,
+                            labelWidth: labelWidth,
+                            isSelected: isKeyboardNavigationActive && index == selectedIndex
+                        )
+                        .modifier(GridRowWrap(
+                            row: CGFloat(index / desiredColumns),
+                            rowWidth: CGFloat(desiredColumns) * (columnWidth + spacing),
+                            rowHeight: appHeight + spacing
+                        ))
+                        .transition(.identity)
                     }
                 }
                 .padding(EdgeInsets(top: gridPadding, leading: gridPadding, bottom: gridPadding, trailing: gridPadding))
@@ -263,8 +225,7 @@ struct FolderView: View {
                         value: scrollOffset
                     )
                 })
-                .animation(LNAnimations.easeInOut, value: pendingDropIndex)
-                .animation(LNAnimations.easeInOut, value: folder.apps)
+                .animation(LNAnimations.drag(speed: appStore.dragAnimationSpeed), value: apps)
                 .animation(LNAnimations.easeInOut, value: selectedIndex)
             }
             .scrollIndicators(.hidden)
@@ -279,13 +240,13 @@ struct FolderView: View {
                 DragPreviewItem(item: .app(draggingApp),
                                 iconSize: iconSize,
                                 labelWidth: labelWidth,
-                                scale: dragPreviewScale)
-                    .position(x: dragPreviewPosition.x, y: dragPreviewPosition.y)
-                    .opacity(dragPreviewOpacity)
+                                scale: dragPreviewScale,
+                                showAppNameBelowIcon: appStore.showAppNameBelowIcon)
+                    .frame(height: appHeight)
+                    .modifier(DragPlacement(pointer: dragPreviewPosition, travel: dropTravel))
+                    .transition(.identity)
                     .zIndex(100)
                     .allowsHitTesting(false)
-                    .animation(LNAnimations.easeInOut, value: dragPreviewScale)
-                    .animation(LNAnimations.easeInOut, value: dragPreviewOpacity)
             }
         }
         .coordinateSpace(name: "folderGrid")
@@ -372,8 +333,6 @@ extension FolderView {
 
     @ViewBuilder
     private func appDraggable(app: AppInfo,
-                              containerSize: CGSize,
-                              columnWidth: CGFloat,
                               appHeight: CGFloat,
                               iconSize: CGFloat,
                               labelWidth: CGFloat,
@@ -400,26 +359,22 @@ extension FolderView {
         .id(app.id)
 
         withMatchedGeometry(base, id: app.id)
-            // 淡入新放置的图标
-            .opacity((lastDroppedAppID == app.id) ? 0 : 1)
-            .animation(LNAnimations.easeInOut, value: lastDroppedAppID)
-            // 拖拽时隐藏原始图标
-            .opacity((isDraggingThisTile && !isSettlingDrop) ? 0 : 1)
-            .animation(LNAnimations.easeInOut, value: isSettlingDrop)
-            .allowsHitTesting(!isDraggingThisTile)
             .contentTransition(.opacity)
             .animation(LNAnimations.smooth, value: isSelected)
+            .opacity(isDraggingThisTile ? 0 : 1)
+            .allowsHitTesting(!isDraggingThisTile)
     }
 
     // MARK: - NSEvent 级别拖拽监听
     private func setupFolderDragMonitor() {
         if let existing = folderDragEventMonitor { NSEvent.removeMonitor(existing) }
         folderDragEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { event in
+            guard !isSettlingDrop else { return event }
             switch event.type {
             case .leftMouseDown:
                 guard !isEditingName, draggingApp == nil else { return event }
                 refreshScrollOffset()
-                let localPoint = convertWindowToFolderGrid(event.locationInWindow)
+                let localPoint = convertWindowToFolderGrid(event)
                 if let idx = indexAt(point: localPoint, containerSize: folderCurrentContainerSize, columnWidth: folderCurrentColumnWidth, appHeight: folderCurrentAppHeight),
                    folder.apps.indices.contains(idx) {
                     folderDragMouseDownApp = folder.apps[idx]
@@ -430,7 +385,7 @@ extension FolderView {
             case .leftMouseDragged:
                 guard !isEditingName else { return event }
                 refreshScrollOffset()
-                let localPoint = convertWindowToFolderGrid(event.locationInWindow)
+                let localPoint = convertWindowToFolderGrid(event)
 
                 if let dragging = draggingApp {
                     dragPreviewPosition = localPoint
@@ -469,7 +424,7 @@ extension FolderView {
                             hasHandedOffDrag = true
                             pendingDropIndex = nil
                             appStore.handoffDraggingApp = dragging
-                            if let window = NSApp.keyWindow {
+                            if let window = event.window ?? NSApp.keyWindow {
                                 appStore.handoffDragScreenLocation = window.convertPoint(toScreen: event.locationInWindow)
                             } else {
                                 appStore.handoffDragScreenLocation = NSEvent.mouseLocation
@@ -486,16 +441,7 @@ extension FolderView {
                     }
 
                     refreshScrollOffset()
-                    if let hoveringIndex = indexAt(point: dragPreviewPosition, containerSize: folderCurrentContainerSize, columnWidth: folderCurrentColumnWidth, appHeight: folderCurrentAppHeight) {
-                        let count = visualApps.count
-                        if count > 0, hoveringIndex == count - 1, dragging != visualApps[hoveringIndex] {
-                            pendingDropIndex = count
-                        } else {
-                            pendingDropIndex = hoveringIndex
-                        }
-                    } else {
-                        pendingDropIndex = nil
-                    }
+                    pendingDropIndex = dropIndex(at: localPoint)
                     return nil
                 }
 
@@ -506,9 +452,8 @@ extension FolderView {
                         withTransaction(tx) {
                             draggingApp = candidate
                             dragSourceApps = folder.apps
-                            dragPreviewOpacity = 1.0
                             dragPreviewScale = 1.2
-                            isSettlingDrop = false
+                            hasHandedOffDrag = false
                         }
                         isDraggingActive = true
                         isKeyboardNavigationActive = false
@@ -521,53 +466,9 @@ extension FolderView {
             case .leftMouseUp:
                 isDraggingActive = false
                 folderDragMouseDownApp = nil
-                guard !isEditingName, let dragging = draggingApp else { return event }
-                isSettlingDrop = true
-                defer {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
-                        draggingApp = nil
-                        dragSourceApps = nil
-                        pendingDropIndex = nil
-                        isSettlingDrop = false
-                        dragPreviewOpacity = 1.0
-                    }
-                }
-                if hasHandedOffDrag {
-                    hasHandedOffDrag = false
-                    outOfBoundsBeganAt = nil
-                    return nil
-                }
-                if let finalIndex = pendingDropIndex {
-                    let targetCenter = cellCenter(for: finalIndex, containerSize: folderCurrentContainerSize,
-                                                  columnWidth: folderCurrentColumnWidth, appHeight: folderCurrentAppHeight)
-                    withAnimation(LNAnimations.easeInOut) {
-                        dragPreviewPosition = targetCenter
-                        dragPreviewScale = 1.0
-                        dragPreviewOpacity = 0.0
-                    }
-                    let sourceApps = dragSourceApps ?? folder.apps
-                    if let from = sourceApps.firstIndex(of: dragging) {
-                        var apps = sourceApps
-                        apps.remove(at: from)
-                        let clamped = min(max(0, finalIndex), apps.count)
-                        apps.insert(dragging, at: clamped)
-                        withAnimation(LNAnimations.easeInOut) {
-                            appStore.reorderAppsInsideFolder(apps, in: folder)
-                        }
-                        lastDroppedAppID = dragging.id
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-                            lastDroppedAppID = nil
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                            appStore.compactItemsWithinPages()
-                        }
-                    }
-                } else {
-                    withAnimation(LNAnimations.easeInOut) {
-                        dragPreviewScale = 1.0
-                        dragPreviewOpacity = 0.0
-                    }
-                }
+                guard !isEditingName, !hasHandedOffDrag, let dragging = draggingApp else { return event }
+                refreshScrollOffset()
+                settleDrop(dragging, at: convertWindowToFolderGrid(event))
                 return nil
 
             default:
@@ -576,18 +477,50 @@ extension FolderView {
         }
     }
 
-    private func convertScreenToFolderGrid(_ screenPoint: CGPoint) -> CGPoint {
-        guard let window = NSApp.keyWindow else { return screenPoint }
-        let windowPoint = window.convertPoint(fromScreen: screenPoint)
-        let windowHeight = window.contentView?.bounds.height ?? window.frame.size.height
-        let x = windowPoint.x - folderGridOriginInWindow.x
-        let yFromTop = windowHeight - windowPoint.y
-        let y = yFromTop - folderGridOriginInWindow.y
-        return CGPoint(x: x, y: y)
+    private func dropIndex(at point: CGPoint) -> Int? {
+        guard let nearest = indexAt(point: point, containerSize: folderCurrentContainerSize,
+                                    columnWidth: folderCurrentColumnWidth, appHeight: folderCurrentAppHeight)
+        else { return nil }
+        let apps = dragSourceApps ?? folder.apps
+        let center = cellCenter(for: nearest, containerSize: folderCurrentContainerSize,
+                                columnWidth: folderCurrentColumnWidth, appHeight: folderCurrentAppHeight)
+        return GeometryUtils.gapIndex(nearest: nearest, point: point, center: center,
+                                      columnWidth: folderCurrentColumnWidth, columns: columnsCount,
+                                      count: apps.count, source: draggingApp.flatMap { apps.firstIndex(of: $0) }) ?? nearest
     }
 
-    private func convertWindowToFolderGrid(_ windowPoint: CGPoint) -> CGPoint {
-        guard let window = NSApp.keyWindow else { return .zero }
+    private func settleDrop(_ dragging: AppInfo, at point: CGPoint) {
+        // 按当前成员列表提交，拖动期间的成员更新不会被旧快照覆盖。
+        let apps = orderedApps(folder.apps, moving: dragging, to: dropIndex(at: point))
+        dragPreviewPosition = point
+        isSettlingDrop = true
+        if apps != folder.apps {
+            appStore.reorderAppsInsideFolder(apps, in: folder)
+        }
+        withAnimation(LNAnimations.drag(speed: appStore.dragAnimationSpeed), completionCriteria: .removed) {
+            if let destination = apps.firstIndex(of: dragging) {
+                let center = cellCenter(for: destination, containerSize: folderCurrentContainerSize,
+                                        columnWidth: folderCurrentColumnWidth, appHeight: folderCurrentAppHeight)
+                dropTravel = CGSize(width: center.x - point.x, height: center.y - point.y)
+            }
+            dragPreviewScale = 1
+        } completion: {
+            // 单次交接浮层和网格图标，让位与吸附共用速度，不再用固定延时。
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                draggingApp = nil
+                dragSourceApps = nil
+                pendingDropIndex = nil
+                isSettlingDrop = false
+                dropTravel = .zero
+            }
+        }
+    }
+
+    private func convertWindowToFolderGrid(_ event: NSEvent) -> CGPoint {
+        guard let window = event.window ?? NSApp.keyWindow else { return .zero }
+        let windowPoint = event.locationInWindow
         let windowHeight = window.contentView?.bounds.height ?? window.frame.size.height
         let yFromTop = windowHeight - windowPoint.y
         return CGPoint(x: windowPoint.x - folderGridOriginInWindow.x,
@@ -676,7 +609,7 @@ extension FolderView {
         
         let index = row * columnsCount + col
         
-        let count = visualAppSlots.count
+        let count = (dragSourceApps ?? folder.apps).count
         if count == 0 { return 0 }
         return min(max(index, 0), count)
     }

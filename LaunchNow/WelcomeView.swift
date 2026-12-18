@@ -24,7 +24,7 @@ struct WelcomeView: View {
                 Text(NSLocalizedString("Hover", comment: "hover"))
                 Text(NSLocalizedString("RunOnBackground", comment: "RunOnBackGround"))
                 Text(NSLocalizedString("Keyboard", comment: "Keyboard"))
-                Text("https://github.com/ggkevinnnn/LaunchNow")
+                Text("https://github.com/illyaness/LaunchNow-Local")
                     .padding()
             }
             .padding()

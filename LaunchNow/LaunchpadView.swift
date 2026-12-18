@@ -98,13 +98,13 @@ struct LaunchpadView: View {
     @State private var windowHiddenObserver: NSObjectProtocol?
     @State private var draggingItem: LaunchpadItem?
     @State private var dragPreviewPosition: CGPoint = .zero
+    @State private var dropTravel: CGSize = .zero
     @State private var dragPreviewScale: CGFloat = 1.2
-    @State private var dragPreviewOpacity: Double = 1.0
+    @State private var folderLanding: FolderLanding?
     @State private var isSettlingDrop: Bool = false
-    @State private var pendingDropIndex: Int? = nil
+    @State private var dropPreview: (index: Int, slots: [LaunchpadItem])?
     @StateObject private var pageFlipManager = PageFlipManager()
-    @State private var folderHoverCandidateIndex: Int? = nil
-    @State private var folderHoverBeganAt: Date? = nil
+    @State private var dragHover: GridDragHover = .none
     @State private var selectedIndex: Int? = nil
     @State private var isKeyboardNavigationActive: Bool = false
     @FocusState private var isSearchFieldFocused: Bool
@@ -120,18 +120,8 @@ struct LaunchpadView: View {
     @State private var currentAppHeight: CGFloat = 0
     @State private var currentIconSize: CGFloat = 0
     
-    // Added states for drag original index and flagsChanged monitor
-    @State private var dragOriginalIndex: Int? = nil
     @State private var dragSourceItems: [LaunchpadItem]? = nil
     @State private var flagsMonitor: Any? = nil
-    
-    // 新增：外部网格落点淡入标记
-    @State private var lastDroppedItemID: String? = nil
-    
-    // 性能优化：使用静态缓存避免状态修改问题
-    private static var geometryCache: [String: CGPoint] = [:]
-    private static var lastGeometryUpdate: Date = Date.distantPast
-    private let geometryCacheTimeout: TimeInterval = 0.1 // 100ms缓存超时
     
     @State private var isHandoffDragging: Bool = false
     @State private var isUserSwiping: Bool = false
@@ -175,28 +165,40 @@ struct LaunchpadView: View {
         cachedPages = makePages(from: filteredItems)
     }
     
+    // 仅在页内按稳定 ID 补位。松手、取消预览也要动画，跨页浮层仍然只绘制一份。
+    private var reorderAnimation: Animation? {
+        guard draggingItem != nil, !isPagingInteractionActive else { return nil }
+        return folderLanding == nil ? LNAnimations.drag(speed: appStore.dragAnimationSpeed)
+                                    : LNAnimations.absorb(speed: appStore.dragAnimationSpeed)
+    }
+
+    private var isOverFolderTarget: Bool {
+        if case .folder = dragHover { return true }
+        return false
+    }
+
     private var currentItems: [LaunchpadItem] {
         draggingItem != nil ? visualItems : filteredItems
     }
     
     private var visualItems: [LaunchpadItem] {
-        let sourceItems = dragSourceItems ?? appStore.items
-        guard let dragging = draggingItem, let pending = pendingDropIndex else { return sourceItems }
-        var items = sourceItems
-        if let sourceIndex = items.firstIndex(of: dragging) {
-            let sourcePage = sourceIndex / config.itemsPerPage
-            let targetPage = pending / config.itemsPerPage
-            if sourcePage == targetPage {
-                items.remove(at: sourceIndex)
-            }
-            // Cross-page: keep source item in place; it will be hidden
-            // by the isDraggingThisTile opacity check during drag
-        }
-        let insertionIndex = max(0, min(pending, items.count))
-        items.insert(.empty("drag_placeholder_\(dragging.id)"), at: insertionIndex)
-        return items
+        // 松手后立即显示提交结果，避免淡出期间旧快照的源图标再次出现。
+        if isSettlingDrop { return folderLanding?.visibleSlots(in: appStore.items) ?? appStore.items }
+        return dropPreview?.slots ?? dragSourceItems ?? appStore.items
     }
-    
+
+    // 只在落点改变时生成一次预览，避免每个网格单元都重新执行级联。
+    private func setHover(_ next: GridDragHover) {
+        guard next != dragHover else { return }
+        dragHover = next
+        guard case .reorder(let index) = next, let draggingItem, let dragSourceItems,
+              let preview = GridLayout.preview(draggingItem, to: index, in: dragSourceItems) else {
+            if dropPreview != nil { dropPreview = nil }
+            return
+        }
+        dropPreview = (index, preview)
+    }
+
     private func makePages(from items: [LaunchpadItem]) -> [[LaunchpadItem]] {
         guard !items.isEmpty else { return [] }
         let itemsPerPage = config.itemsPerPage
@@ -213,6 +215,7 @@ struct LaunchpadView: View {
     
     var body: some View {
         GeometryReader { geo in
+            let visiblePages = pages
             let actualTopPadding = config.isFullscreen ? geo.size.height * config.topPadding : 0
             let actualBottomPadding = config.isFullscreen ? geo.size.height * config.bottomPadding : 0
             let actualHorizontalPadding = config.isFullscreen ? geo.size.width * config.horizontalPadding : 0
@@ -227,7 +230,7 @@ struct LaunchpadView: View {
                     TextField(NSLocalizedString("Search", comment: "Search"), text: $appStore.searchText)
                     .disabled(isFolderOpen)
                     .onChange(of: appStore.searchText) {
-                        guard !isFolderOpen else { return }
+                        guard !isFolderOpen, !isSettlingDrop else { return }
                         appStore.currentPage = 0
                         selectedIndex = filteredItems.isEmpty ? nil : 0
                         isKeyboardNavigationActive = false
@@ -312,15 +315,15 @@ struct LaunchpadView: View {
                                 }
                             // 内容
                             HStack(spacing: config.pageSpacing) {
-                                ForEach(pages.indices, id: \.self) { index in
-                                    let pageItems = pages[index]
+                                ForEach(visiblePages.indices, id: \.self) { index in
+                                    let pageItems = visiblePages[index]
                                     VStack(alignment: .leading, spacing: 0) {
                                         // 在网格上方添加动态padding
                                         if config.isFullscreen {
                                             Spacer()
                                                 .frame(height: actualTopPadding)
                                         }
-                                        if shouldRenderPage(index, totalPages: pages.count) {
+                                        if shouldRenderPage(index) {
                                             LazyVGrid(columns: config.gridItems, spacing: config.rowSpacing) {
                                                 ForEach(Array(pageItems.enumerated()), id: \.element.id) { localOffset, item in
                                                     let globalIndex = index * config.itemsPerPage + localOffset
@@ -335,10 +338,16 @@ struct LaunchpadView: View {
                                                         labelWidth: columnWidth * 0.9,
                                                         isSelected: (!isFolderOpen && isKeyboardNavigationActive && selectedIndex == globalIndex)
                                                     )
+                                                    .modifier(GridRowWrap(
+                                                        row: CGFloat(localOffset / config.columns),
+                                                        rowWidth: CGFloat(config.columns) * (columnWidth + config.columnSpacing),
+                                                        rowHeight: appHeight + config.rowSpacing
+                                                    ))
+                                                    .transition(.identity)
                                                 }
                                             }
                                             .frame(maxHeight: .infinity, alignment: .top)
-                                            .animation(LNAnimations.easeInOut, value: pendingDropIndex)
+                                            .animation(reorderAnimation, value: pageItems.map(\.id))
                                         } else {
                                             Color.clear
                                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -354,9 +363,19 @@ struct LaunchpadView: View {
 
                             // 将预览提升到外层坐标空间，避免受到 offset 影响
                             if let draggingItem {
-                                DragPreviewItem(item: draggingItem, iconSize: iconSize, labelWidth: columnWidth * 0.9, scale: dragPreviewScale)
-                                    .position(x: dragPreviewPosition.x, y: dragPreviewPosition.y)
-                                    .opacity(dragPreviewOpacity)
+                                DragPreviewItem(item: draggingItem, iconSize: iconSize, labelWidth: columnWidth * 0.9,
+                                                scale: dragPreviewScale, showAppNameBelowIcon: appStore.showAppNameBelowIcon,
+                                                isOverFolder: isOverFolderTarget, landing: folderLanding,
+                                                speed: appStore.dragAnimationSpeed)
+                                    .frame(height: appHeight)
+                                    .modifier(DragPlacement(pointer: dragPreviewPosition, travel: dropTravel))
+                                    .transition(.identity)
+                                    .transaction { transaction in
+                                        // 翻页时只移动页面，浮层直接跟随指针。
+                                        if !isSettlingDrop {
+                                            transaction.animation = nil
+                                        }
+                                    }
                                     .zIndex(100)
                                     .allowsHitTesting(false)
                             }
@@ -398,6 +417,9 @@ struct LaunchpadView: View {
                             }
                         }
                         .onChange(of: appStore.currentPage) {
+                            if let index = dragHover.index, pageOf(index: index) != appStore.currentPage {
+                                setHover(.none)
+                            }
                             DispatchQueue.main.async {
                                 captureGridGeometry(geo, columnWidth: columnWidth, appHeight: appHeight, iconSize: iconSize)
                                 
@@ -436,9 +458,9 @@ struct LaunchpadView: View {
                 }
                 
                 // Merged PageIndicator - add tap to jump to page
-                if pages.count > 1 {
+                if visiblePages.count > 1 {
                     HStack(spacing: 8) {
-                        ForEach(0..<pages.count, id: \.self) { index in
+                        ForEach(0..<visiblePages.count, id: \.self) { index in
                             Circle()
                                 .fill(appStore.currentPage == index ? Color.gray : Color.gray.opacity(0.3))
                                 .frame(width: 8, height: 8)
@@ -587,6 +609,17 @@ struct LaunchpadView: View {
                 }
             }
         )
+        // 换格、继续移动、进入中心或结束拖动时，SwiftUI 会取消旧的等待。
+        .task(id: dragHover) { [hover = dragHover] in
+            guard case .waiting(let index, _) = hover else { return }
+            do {
+                try await Task.sleep(for: .seconds(DragSettings.delay(appStore.reorderDelay)))
+            } catch { return }
+            guard !Task.isCancelled, dragHover == hover, draggingItem != nil,
+                  !isSettlingDrop, !appStore.isOptionFolderMode,
+                  pageOf(index: index) == appStore.currentPage else { return }
+            setHover(.reorder(index: index))
+        }
         .onChange(of: appStore.items) {
             guard draggingItem == nil else { return }
             clampSelection()
@@ -607,11 +640,12 @@ struct LaunchpadView: View {
               // 统一拖拽事件监听（持久化，覆盖完整生命周期）
               if let existing = dragEventMonitor { NSEvent.removeMonitor(existing) }
               dragEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { event in
-                    guard !isHandoffDragging, !isFolderOpen, !appStore.isSetting else { return event }
+                  guard !isHandoffDragging, !isSettlingDrop, !isFolderOpen, !appStore.isSetting else { return event }
                   switch event.type {
                   case .leftMouseDown:
                       guard draggingItem == nil else { return event }
-                      let localPoint = convertScreenToGrid(NSEvent.mouseLocation)
+                      dragMouseDownItem = nil
+                      let localPoint = gridPoint(for: event)
                       if let idx = indexAt(point: localPoint, in: currentContainerSize,
                                            pageIndex: appStore.currentPage,
                                            columnWidth: currentColumnWidth,
@@ -625,15 +659,13 @@ struct LaunchpadView: View {
                       }
                       return event
                   case .leftMouseDragged:
-                      if let dragging = draggingItem {
-                          let localPoint = convertScreenToGrid(NSEvent.mouseLocation)
-                          applyDragUpdate(at: localPoint, containerSize: currentContainerSize,
-                                          columnWidth: currentColumnWidth, appHeight: currentAppHeight,
-                                          iconSize: currentIconSize)
+                      if draggingItem != nil {
+                          let localPoint = gridPoint(for: event)
+                          applyDragUpdate(at: localPoint)
                           return nil
                       }
                       if let candidate = dragMouseDownItem {
-                          let localPoint = convertScreenToGrid(NSEvent.mouseLocation)
+                          let localPoint = gridPoint(for: event)
                           let dist = hypot(localPoint.x - dragMouseDownLocation.x, localPoint.y - dragMouseDownLocation.y)
                           if dist >= 2.0 {
                               var tx = Transaction(); tx.disablesAnimations = true
@@ -641,25 +673,23 @@ struct LaunchpadView: View {
                                   draggingItem = candidate
                                   dragSourceItems = appStore.items
                               }
-                              dragOriginalIndex = appStore.items.firstIndex(of: candidate) ?? filteredItems.firstIndex(of: candidate)
+                              dragPreviewScale = 1.2
                               isKeyboardNavigationActive = false
-                              appStore.isDragCreatingFolder = false
-                              appStore.folderCreationTarget = nil
-                              dragPreviewPosition = localPoint
+                              setHover(.none)
+                              dragPreviewPosition = dragMouseDownLocation
                               dragMouseDownItem = nil
-                              applyDragUpdate(at: localPoint, containerSize: currentContainerSize,
-                                              columnWidth: currentColumnWidth, appHeight: currentAppHeight,
-                                              iconSize: currentIconSize)
+                              applyDragUpdate(at: localPoint)
+                              return nil
                           }
                       }
                       return event
                   case .leftMouseUp:
                       dragMouseDownItem = nil
-                      if let _ = draggingItem {
+                      if draggingItem != nil {
+                          updateHover(at: gridPoint(for: event))
                           finalizeDragOperation(containerSize: currentContainerSize,
                                                 columnWidth: currentColumnWidth,
-                                                appHeight: currentAppHeight,
-                                                iconSize: currentIconSize)
+                                                appHeight: currentAppHeight)
                       }
                       return event
                   default:
@@ -674,20 +704,7 @@ struct LaunchpadView: View {
                   } else if draggingItem != nil {
                       finalizeDragOperation(containerSize: currentContainerSize,
                                             columnWidth: currentColumnWidth,
-                                            appHeight: currentAppHeight,
-                                            iconSize: currentIconSize)
-                  }
-                  DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                      if draggingItem != nil {
-                          draggingItem = nil
-                          dragSourceItems = nil
-                          pendingDropIndex = nil
-                          appStore.isDragCreatingFolder = false
-                          appStore.folderCreationTarget = nil
-                          isSettlingDrop = false
-                          resetDragPagingState()
-                          clampSelection()
-                      }
+                                            appHeight: currentAppHeight)
                   }
                }
                // 监听按键修饰符变化（Option 模式）
@@ -696,6 +713,9 @@ struct LaunchpadView: View {
                    let isOptionDown = event.modifierFlags.contains(.option)
                    if appStore.isOptionFolderMode != isOptionDown {
                        appStore.isOptionFolderMode = isOptionDown
+                       if draggingItem != nil, !isSettlingDrop {
+                           updateHover(at: dragPreviewPosition)
+                       }
                    }
                    return event
                }
@@ -706,6 +726,7 @@ struct LaunchpadView: View {
               checkCacheStatus()
           }
         .onDisappear {
+            setHover(.none)
             [keyMonitor, handoffEventMonitor, dragEventMonitor].forEach { monitor in
                 if let monitor = monitor { NSEvent.removeMonitor(monitor) }
             }
@@ -794,11 +815,9 @@ struct LaunchpadView: View {
             dragSourceItems = appStore.items
         }
         isKeyboardNavigationActive = false
-        appStore.isDragCreatingFolder = false
-        appStore.folderCreationTarget = nil
+        setHover(.none)
         dragPreviewScale = 1.2
         dragPreviewPosition = localPoint
-        // 使接力拖拽与普通拖拽一致：预创建新页面以支持边缘翻页
         isHandoffDragging = true
 
         // 智能跳页：根据拖拽位置决定是否跳转到合适的页面
@@ -818,15 +837,12 @@ struct LaunchpadView: View {
         handoffEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { event in
             switch event.type {
             case .leftMouseDragged:
-                let lp = convertScreenToGrid(NSEvent.mouseLocation)
+                let lp = gridPoint(for: event)
                 // 复用与普通拖拽相同的核心更新逻辑
-                applyDragUpdate(at: lp,
-                                containerSize: currentContainerSize,
-                                columnWidth: currentColumnWidth,
-                                appHeight: currentAppHeight,
-                                iconSize: currentIconSize)
+                applyDragUpdate(at: lp)
                 return nil
             case .leftMouseUp:
+                updateHover(at: gridPoint(for: event))
                 finalizeHandoffDrag()
                 return nil
             default:
@@ -838,9 +854,19 @@ struct LaunchpadView: View {
         appStore.handoffDragScreenLocation = nil
     }
 
+    // 使用与按下、移动事件对应的位置。快速拖动时，全局指针可能已越过多个格子。
+    private func gridPoint(for event: NSEvent) -> CGPoint {
+        guard let window = event.window else { return convertScreenToGrid(NSEvent.mouseLocation) }
+        // 设置面板关闭或窗口刚激活时，keyWindow 可能尚未切回网格。
+        return convertWindowToGrid(event.locationInWindow, in: window)
+    }
+
     private func convertScreenToGrid(_ screenPoint: CGPoint) -> CGPoint {
-        guard let window = NSApp.keyWindow else { return screenPoint }
-        let windowPoint = window.convertPoint(fromScreen: screenPoint)
+        guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return screenPoint }
+        return convertWindowToGrid(window.convertPoint(fromScreen: screenPoint), in: window)
+    }
+
+    private func convertWindowToGrid(_ windowPoint: CGPoint, in window: NSWindow) -> CGPoint {
         // SwiftUI 的 .global 顶部为原点，AppKit 窗口坐标底部为原点，需要翻转 y
         let windowHeight = window.contentView?.bounds.height ?? window.frame.size.height
         let x = windowPoint.x - gridOriginInWindow.x
@@ -857,27 +883,8 @@ struct LaunchpadView: View {
     private func finalizeHandoffDrag() {
         guard !isSettlingDrop else { return }
         guard draggingItem != nil else { return }
-        // 在接力拖拽模式下，落点时再计算目标索引，过程中不展示吸附
-        if isHandoffDragging && pendingDropIndex == nil {
-            if let idx = indexAt(point: dragPreviewPosition,
-                                  in: currentContainerSize,
-                                  pageIndex: appStore.currentPage,
-                                  columnWidth: currentColumnWidth,
-                                  appHeight: currentAppHeight) {
-                pendingDropIndex = idx
-            } else {
-                pendingDropIndex = predictedDropIndex(for: dragPreviewPosition,
-                                                      in: currentContainerSize,
-                                                      columnWidth: currentColumnWidth,
-                                                      appHeight: currentAppHeight)
-            }
-        }
-
-        withAnimation(LNAnimations.easeInOut) {
-            dragPreviewOpacity = 0.0
-        }
-        // 让 finalizeDragOperation 处理落点排序逻辑（它内部会设置 isSettlingDrop）
-        finalizeDragOperation(containerSize: currentContainerSize, columnWidth: currentColumnWidth, appHeight: currentAppHeight, iconSize: currentIconSize)
+        // 与普通拖拽共用落点解析，避免提前插入占位符盖住目标文件夹。
+        finalizeDragOperation(containerSize: currentContainerSize, columnWidth: currentColumnWidth, appHeight: currentAppHeight)
 
         if let monitor = handoffEventMonitor { NSEvent.removeMonitor(monitor); handoffEventMonitor = nil }
     }
@@ -991,6 +998,7 @@ extension LaunchpadView {
             windowHiddenObserver = nil
         }
         windowHiddenObserver = NotificationCenter.default.addObserver(forName: .launchpadWindowHidden, object: nil, queue: .main) { _ in
+            setHover(.none)
             selectedIndex = 0
         }
     }
@@ -1195,7 +1203,7 @@ extension LaunchpadView {
 
 // MARK: - View builders
 extension LaunchpadView {
-    private func shouldRenderPage(_ index: Int, totalPages: Int) -> Bool {
+    private func shouldRenderPage(_ index: Int) -> Bool {
         // Current page is always rendered
         if index == appStore.currentPage { return true }
         // Adjacent pages are rendered only while swiping or transitioning,
@@ -1230,20 +1238,6 @@ extension LaunchpadView {
         } else {
             let shouldAllowHover = draggingItem == nil && !isPagingInteractionActive
 
-            let isCenterCreatingTarget: Bool = {
-                guard let draggingItem, let idx = currentItems.firstIndex(of: item) else { return false }
-                guard case .app = draggingItem else { return false }
-                guard appStore.isDragCreatingFolder else { return false }
-                switch item {
-                case .app(let targetApp):
-                    return appStore.folderCreationTarget?.id == targetApp.id
-                case .folder:
-                    return folderHoverCandidateIndex == idx
-                case .empty:
-                    return false
-                }
-            }()
-
             let base = LaunchpadItemButton(
                 item: item,
                 iconSize: iconSize,
@@ -1251,7 +1245,9 @@ extension LaunchpadView {
                 isSelected: isSelected,
                 showAppNameBelowIcon: appStore.showAppNameBelowIcon,
                 shouldAllowHover: shouldAllowHover,
-                externalScale: isCenterCreatingTarget ? 1.2 : nil,
+                isFolderDropTarget: dragHover == .folder(index: globalIndex) && !isSettlingDrop,
+                landingTitle: folderLanding?.target == item ? folderLanding?.folder.name : nil,
+                dragAnimationSpeed: appStore.dragAnimationSpeed,
                 onTap: { if draggingItem == nil { handleItemTap(item) } }
             )
             .equatable()
@@ -1272,24 +1268,11 @@ extension LaunchpadView {
                 }
             }
 
-            // Use @ViewBuilder conditional instead of AnyView to allow SwiftUI structural diffing
-            if appStore.searchText.isEmpty && !isFolderOpen {
-                let isDraggingThisTile = (draggingItem == item)
-
-                withMatchedGeometry(base, id: item.id)
-                    // Fade in newly dropped item
-                    .opacity((lastDroppedItemID == item.id) ? 0 : 1)
-                    .animation(LNAnimations.easeInOut, value: lastDroppedItemID)
-                    // Hide tile while it is being dragged
-                    .opacity((isDraggingThisTile && !isSettlingDrop) ? 0 : 1)
-                    .animation(LNAnimations.easeInOut, value: isSettlingDrop)
-                    .allowsHitTesting(!isDraggingThisTile)
-            } else {
-                withMatchedGeometry(base, id: item.id)
-                    // Fade in newly dropped item
-                    .opacity((lastDroppedItemID == item.id) ? 0 : 1)
-                    .animation(LNAnimations.easeInOut, value: lastDroppedItemID)
-            }
+            let isDraggingThisTile = draggingItem == item
+            withMatchedGeometry(base, id: item.id)
+                // 拖动浮层移除后再显示落点，避免松手时同时绘制两份图标。
+                .opacity(isDraggingThisTile ? 0 : 1)
+                .allowsHitTesting(!isDraggingThisTile)
         }
     }
 }
@@ -1299,58 +1282,24 @@ extension LaunchpadView {
 extension LaunchpadView {
     private func pageOf(index: Int) -> Int { index / config.itemsPerPage }
 
-    private func cellOrigin(for globalIndex: Int,
-                            in containerSize: CGSize,
-                            pageIndex: Int,
-                            columnWidth: CGFloat,
-                            appHeight: CGFloat) -> CGPoint {
-        let columns = config.columns
-        let displayedOffsetInPage: Int = {
-            guard pages.indices.contains(pageIndex), currentItems.indices.contains(globalIndex) else {
-                return globalIndex % config.itemsPerPage
-            }
-            let pageItems = pages[pageIndex]
-            let item = currentItems[globalIndex]
-            return pageItems.firstIndex(of: item) ?? (globalIndex % config.itemsPerPage)
-        }()
-        
-        let verticalOffset = config.isFullscreen ? (currentContainerSize.height * config.topPadding) : 0
-        let base = GeometryUtils.cellOrigin(for: displayedOffsetInPage,
-                                      containerSize: containerSize,
-                                      pageIndex: pageIndex,
-                                      columnWidth: columnWidth,
-                                      appHeight: appHeight,
-                                      columns: columns,
-                                      columnSpacing: config.columnSpacing,
-                                      rowSpacing: config.rowSpacing,
-                                      pageSpacing: config.pageSpacing,
-                                      currentPage: appStore.currentPage)
-        return CGPoint(x: base.x, y: base.y + verticalOffset)
-    }
-
     private func cellCenter(for globalIndex: Int,
                             in containerSize: CGSize,
                             pageIndex: Int,
                             columnWidth: CGFloat,
                             appHeight: CGFloat) -> CGPoint {
-        // 性能优化：使用缓存避免重复计算
-        let cacheKey = "center_\(globalIndex)_\(pageIndex)_\(containerSize.width)_\(containerSize.height)_\(columnWidth)_\(appHeight)"
-        
-        // 检查缓存是否有效
-        let now = Date()
-        if now.timeIntervalSince(Self.lastGeometryUpdate) < geometryCacheTimeout,
-           let cached = Self.geometryCache[cacheKey] {
-            return cached
-        }
-        
-        let origin = cellOrigin(for: globalIndex, in: containerSize, pageIndex: pageIndex, columnWidth: columnWidth, appHeight: appHeight)
-        let center = CGPoint(x: origin.x + columnWidth / 2, y: origin.y + appHeight / 2)
-        
-        // 直接更新缓存（这些函数总是在主线程调用）
-        Self.geometryCache[cacheKey] = center
-        Self.lastGeometryUpdate = now
-        
-        return center
+        // 中心点与当前页偏移有关，翻页时不可复用上一帧的屏幕坐标。
+        let center = GeometryUtils.cellCenter(for: globalIndex % config.itemsPerPage,
+                                              containerSize: containerSize,
+                                              pageIndex: pageIndex,
+                                              columnWidth: columnWidth,
+                                              appHeight: appHeight,
+                                              columns: config.columns,
+                                              columnSpacing: config.columnSpacing,
+                                              rowSpacing: config.rowSpacing,
+                                              pageSpacing: config.pageSpacing,
+                                              currentPage: appStore.currentPage)
+        let top = config.isFullscreen ? currentContainerSize.height * config.topPadding : 0
+        return CGPoint(x: center.x, y: center.y + top)
     }
 
     private func indexAt(point: CGPoint,
@@ -1358,8 +1307,7 @@ extension LaunchpadView {
                          pageIndex: Int,
                          columnWidth: CGFloat,
                          appHeight: CGFloat) -> Int? {
-        guard pages.indices.contains(pageIndex) else { return nil }
-        let pageItems = pages[pageIndex]
+        guard pageIndex >= 0 else { return nil }
         
         let verticalOffset = config.isFullscreen ? (currentContainerSize.height * config.topPadding) : 0
         let adjustedPoint = CGPoint(x: point.x, y: point.y - verticalOffset)
@@ -1374,53 +1322,12 @@ extension LaunchpadView {
                                                       rowSpacing: config.rowSpacing,
                                                       pageSpacing: config.pageSpacing,
                                                       currentPage: appStore.currentPage,
-                                                      itemsPerPage: config.itemsPerPage,
-                                                      pageItems: pageItems) else { return nil }
+                                                      itemsPerPage: config.itemsPerPage) else { return nil }
         
-        let startIndexInCurrentItems = pages.prefix(pageIndex).reduce(0) { $0 + $1.count }
-        let globalIndex = startIndexInCurrentItems + offsetInPage
+        let globalIndex = pageIndex * config.itemsPerPage + offsetInPage
         return currentItems.indices.contains(globalIndex) ? globalIndex : nil
     }
 
-    private func isPointInCenterArea(point: CGPoint,
-                                      targetIndex: Int,
-                                      containerSize: CGSize,
-                                      pageIndex: Int,
-                                      columnWidth: CGFloat,
-                                      appHeight: CGFloat,
-                                      iconSize: CGFloat) -> Bool {
-        // 性能优化：使用缓存避免重复计算
-        let cacheKey = "centerArea_\(targetIndex)_\(pageIndex)_\(containerSize.width)_\(containerSize.height)_\(columnWidth)_\(appHeight)_\(iconSize)"
-        
-        let now = Date()
-        if now.timeIntervalSince(Self.lastGeometryUpdate) < geometryCacheTimeout,
-           let cached = Self.geometryCache[cacheKey] {
-            let centerAreaSize = iconSize * 1.6
-            let centerAreaRect = CGRect(
-                x: cached.x - centerAreaSize / 2,
-                y: cached.y - centerAreaSize / 2,
-                width: centerAreaSize,
-                height: centerAreaSize
-            )
-            return centerAreaRect.contains(point)
-        }
-        
-        let targetCenter = cellCenter(for: targetIndex, in: containerSize, pageIndex: pageIndex, columnWidth: columnWidth, appHeight: appHeight)
-        let scale: CGFloat = 1.2
-        let centerAreaSize = iconSize * scale
-        let centerAreaRect = CGRect(
-            x: targetCenter.x - centerAreaSize / 2,
-            y: targetCenter.y - centerAreaSize / 2,
-            width: centerAreaSize,
-            height: centerAreaSize
-        )
-        
-        // 直接更新缓存（这些函数总是在主线程调用）
-        Self.geometryCache[cacheKey] = targetCenter
-        Self.lastGeometryUpdate = now
-        
-        return centerAreaRect.contains(point)
-    }
 }
 
 // MARK: - Scroll handling (mouse wheel and trackpad)
@@ -1646,16 +1553,6 @@ extension LaunchpadView {
         
         // 布局已自适应窗口大小，无需视觉缩放；坐标转换使用 1.0
         proportionalScaleFactor = 1.0
-        
-        // 性能优化：清理过期的几何缓存
-        let now = Date()
-        if now.timeIntervalSince(Self.lastGeometryUpdate) > geometryCacheTimeout * 2 {
-            // 异步清理缓存，避免在视图更新期间修改状态
-            DispatchQueue.main.async {
-                Self.geometryCache.removeAll()
-                Self.lastGeometryUpdate = now
-            }
-        }
     }
 
     fileprivate func flipPageIfNeeded(at point: CGPoint, in containerSize: CGSize) -> Bool {
@@ -1675,18 +1572,13 @@ extension LaunchpadView {
             return false
         } else if point.x >= containerSize.width - edgeMargin {
             let nextPage = appStore.currentPage + 1
-            let itemsPerPage = config.itemsPerPage
-            let storePageCount = max(1, (appStore.items.count + itemsPerPage - 1) / itemsPerPage)
-
-            // 右边缘超出最后一页时，最多只新增一页（AppStore 内部负责去重）
-            if nextPage >= storePageCount {
-                if appStore.createNewPageForDrag() {
-                    dragSourceItems = appStore.items
-                }
+            // 临时页仅存在于预览中，取消或进入文件夹都不会触发空页自动保存。
+            guard let source = dragSourceItems else { return false }
+            if nextPage * config.itemsPerPage >= source.count {
+                dropPreview = nil
+                dragSourceItems = GridLayout.appendingPage(to: source)
             }
-
-            let maxPageIndex = max(0, (max(appStore.items.count, 1) - 1) / itemsPerPage)
-            let targetPage = min(nextPage, maxPageIndex)
+            let targetPage = nextPage
             if performSmoothPageFlipDuringDrag(to: targetPage, pageWidth: pageWidth) {
                 pageFlipManager.recordFlip()
                 return true
@@ -1698,42 +1590,11 @@ extension LaunchpadView {
     }
 
     fileprivate func predictedDropIndex(for point: CGPoint, in containerSize: CGSize, columnWidth: CGFloat, appHeight: CGFloat) -> Int? {
-        if let predicted = indexAt(point: point,
-                                   in: containerSize,
-                                   pageIndex: appStore.currentPage,
-                                   columnWidth: columnWidth,
-                                   appHeight: appHeight) {
-            return predicted
-        }
-        
-        let edgeMargin: CGFloat = config.pageNavigation.edgeFlipMargin
-        let itemsPerPage = config.itemsPerPage
-        let effectiveCount = max(currentItems.count, appStore.items.count)
-        
-        if point.x <= edgeMargin && appStore.currentPage > 0 {
-            let prevPage = appStore.currentPage - 1
-            let prevPageStart = prevPage * itemsPerPage
-            let prevPageEnd = min(prevPageStart + itemsPerPage, effectiveCount)
-            return max(prevPageStart, prevPageEnd - 1)
-        } else if point.x >= containerSize.width - edgeMargin {
-            let nextPage = appStore.currentPage + 1
-            let nextPageStart = nextPage * itemsPerPage
-            
-            if nextPageStart >= effectiveCount {
-                let currentPageStart = appStore.currentPage * itemsPerPage
-                let currentPageEnd = min(currentPageStart + itemsPerPage, effectiveCount)
-                return max(currentPageStart, currentPageEnd - 1)
-            } else {
-                return min(nextPageStart, effectiveCount - 1)
-            }
-        } else {
-            if point.x <= edgeMargin {
-                return appStore.currentPage * itemsPerPage
-            } else {
-                let currentPageEnd = min((appStore.currentPage + 1) * itemsPerPage, effectiveCount)
-                return max(appStore.currentPage * itemsPerPage, currentPageEnd - 1)
-            }
-        }
+        let pointer = indexAt(point: point, in: containerSize, pageIndex: appStore.currentPage,
+                              columnWidth: columnWidth, appHeight: appHeight)
+        return GridLayout.dropIndex(on: appStore.currentPage, count: dragSourceItems?.count ?? appStore.items.count,
+                                    pending: dragHover.index, pointer: pointer,
+                                    atLeftEdge: point.x <= config.pageNavigation.edgeFlipMargin)
     }
 }
 
@@ -1752,252 +1613,80 @@ extension LaunchpadView {
     }
     
     // 统一的拖拽结束处理逻辑（普通拖拽与接力拖拽共用）
-    private func finalizeDragOperation(containerSize: CGSize, columnWidth: CGFloat, appHeight: CGFloat, iconSize: CGFloat) {
+    private func finalizeDragOperation(containerSize: CGSize, columnWidth: CGFloat, appHeight: CGFloat) {
         guard !isSettlingDrop else { return }
         guard let dragging = draggingItem else { return }
+        let target = predictedDropIndex(for: dragPreviewPosition, in: containerSize,
+                                        columnWidth: columnWidth, appHeight: appHeight)
         isSettlingDrop = true
-        
-        // Option 模式：如果没有成功创建/加入文件夹，则撤销放置并回弹
-        if appStore.isOptionFolderMode {
-            if appStore.isDragCreatingFolder {
-                // 将在后续文件夹逻辑中处理
-            } else {
-                // 回弹到原始位置
-                if let original = dragOriginalIndex {
-                    let targetCenter = cellCenter(for: original,
-                                                  in: containerSize,
-                                                  pageIndex: pageOf(index: original),
-                                                  columnWidth: columnWidth,
-                                                  appHeight: appHeight)
-                    withAnimation(LNAnimations.easeInOut) {
-                        dragPreviewPosition = targetCenter
-                        dragPreviewScale = 1.0
-                        dragPreviewOpacity = 0.0
-                    }
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    draggingItem = nil
-                    dragSourceItems = nil
-                    pendingDropIndex = nil
-                    dragOriginalIndex = nil
-                    resetDragPagingState()
-                    appStore.isDragCreatingFolder = false
-                    appStore.folderCreationTarget = nil
-                    clearHoveringState()
-                    isSettlingDrop = false
-                    dragPreviewOpacity = 1.0
-                    clampSelection()
-                }
-                return
-            }
-        }
-        
-        // 处理文件夹创建逻辑
-        if appStore.isDragCreatingFolder, case .app(let app) = dragging {
-            if let targetApp = appStore.folderCreationTarget {
-                if let insertAt = appStore.items.firstIndex(where: {
-                    if case .app(let candidate) = $0 {
-                        return candidate.id == targetApp.id
-                    }
-                    return false
-                }) {
-                    let newFolder = appStore.createFolder(with: [app, targetApp], insertAt: insertAt)
-                    if let folderIndex = appStore.items.firstIndex(where: {
-                        if case .folder(let folder) = $0 {
-                            return folder.id == newFolder.id
-                        }
-                        return false
-                    }) {
-                        let targetCenter = cellCenter(for: folderIndex,
-                                                      in: containerSize,
-                                                      pageIndex: pageOf(index: folderIndex),
-                                                      columnWidth: columnWidth,
-                                                      appHeight: appHeight)
-                        withAnimation(LNAnimations.easeInOut) {
-                            dragPreviewPosition = targetCenter
-                            dragPreviewScale = 1.0
-                            dragPreviewOpacity = 0.0
-                        }
-                    }
-                } else {
-                    let newFolder = appStore.createFolder(with: [app, targetApp])
-                    if let folderIndex = appStore.items.firstIndex(where: {
-                        if case .folder(let folder) = $0 {
-                            return folder.id == newFolder.id
-                        }
-                        return false
-                    }) {
-                        let targetCenter = cellCenter(for: folderIndex,
-                                                      in: containerSize,
-                                                      pageIndex: pageOf(index: folderIndex),
-                                                      columnWidth: columnWidth,
-                                                      appHeight: appHeight)
-                        withAnimation(LNAnimations.easeInOut) {
-                            dragPreviewPosition = targetCenter
-                            dragPreviewScale = 1.0
-                            dragPreviewOpacity = 0.0
-                        }
-                    }
-                }
-                // 文件夹创建完成后不需要额外淡入
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    draggingItem = nil
-                    dragSourceItems = nil
-                    pendingDropIndex = nil
-                    dragOriginalIndex = nil
-                    resetDragPagingState()
-                    clearHoveringState()
-                    isSettlingDrop = false
-                    dragPreviewOpacity = 1.0
-                    clampSelection()
-                }
-                return
-            } else {
-                if let hoveringIndex = indexAt(point: dragPreviewPosition,
-                                               in: containerSize,
-                                               pageIndex: appStore.currentPage,
-                                               columnWidth: columnWidth,
-                                               appHeight: appHeight),
-                   currentItems.indices.contains(hoveringIndex),
-                   case .folder(let folder) = currentItems[hoveringIndex] {
-                    appStore.addAppToFolder(app, folder: folder)
-                    let targetCenter = cellCenter(for: hoveringIndex,
-                                                  in: containerSize,
-                                                  pageIndex: appStore.currentPage,
-                                                  columnWidth: columnWidth,
-                                                  appHeight: appHeight)
-                    withAnimation(LNAnimations.easeInOut) {
-                        dragPreviewPosition = targetCenter
-                        dragPreviewScale = 1.0
-                        dragPreviewOpacity = 0.0
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                        draggingItem = nil
-                        dragSourceItems = nil
-                        pendingDropIndex = nil
-                        dragOriginalIndex = nil
-                        resetDragPagingState()
-                        clearHoveringState()
-                        isSettlingDrop = false
-                        dragPreviewOpacity = 1.0
-                        clampSelection()
-                    }
-                    return
-                }
-            }
-            appStore.isDragCreatingFolder = false
-            appStore.folderCreationTarget = nil
-        }
-        
-        // 处理普通拖拽逻辑
-        let sourceItems = dragSourceItems ?? appStore.items
-        if let sourceIndexInItems = sourceItems.firstIndex(of: dragging) {
-            let itemsPerPage = config.itemsPerPage
-            let currentPageStart = appStore.currentPage * itemsPerPage
-            let currentPageEndExclusive = min(currentPageStart + itemsPerPage, sourceItems.count)
-            let currentPageLastIndex = max(currentPageStart, currentPageEndExclusive - 1)
 
-            // Use pendingDropIndex if already set during drag, otherwise compute from pointer position
-            let resolvedCurrentPageIndex: Int = {
-                if let pending = pendingDropIndex, pending >= 0, pending < sourceItems.count {
-                    return pending
-                }
-                if let idx = indexAt(point: dragPreviewPosition,
-                                     in: containerSize,
-                                     pageIndex: appStore.currentPage,
-                                     columnWidth: columnWidth,
-                                     appHeight: appHeight),
-                   idx >= currentPageStart,
-                   idx < currentPageEndExclusive {
-                    return idx
-                }
-                return currentPageLastIndex
-            }()
-            let boundedFinalIndex = max(0, min(resolvedCurrentPageIndex, max(sourceItems.count - 1, 0)))
-            pendingDropIndex = boundedFinalIndex
-            // 检查是否为跨页拖拽
-            let targetPage = boundedFinalIndex / config.itemsPerPage
-            let sourcePage = sourceIndexInItems / config.itemsPerPage
-            
-            // 视觉吸附到目标格中心
-            let dropDisplayIndex = boundedFinalIndex
-            let finalPage = pageOf(index: dropDisplayIndex)
-            let targetCenter = cellCenter(for: dropDisplayIndex,
-                                          in: containerSize,
-                                          pageIndex: finalPage,
-                                          columnWidth: columnWidth,
-                                          appHeight: appHeight)
-            withAnimation(LNAnimations.easeInOut) {
-                dragPreviewPosition = targetCenter
-                dragPreviewScale = 1.0
-                dragPreviewOpacity = 0.0
+        let source = appStore.items.firstIndex(of: dragging)
+        var destination = source
+        var landing: FolderLanding?
+        if case .folder(let hover) = dragHover, pageOf(index: hover) == appStore.currentPage,
+           let snapshot = dragSourceItems, snapshot.indices.contains(hover),
+           let app = draggedAppForFolderDrop(dragging, source: source) {
+            if case .app(let targetApp) = snapshot[hover], targetApp.id != app.id,
+               let index = appStore.items.firstIndex(of: .app(targetApp)),
+               case .app(let latest) = appStore.items[index] {
+                let folder = appStore.createFolder(with: [app, latest], insertAt: index)
+                destination = appStore.items.firstIndex(of: .folder(folder))
+            } else if case .folder(let folder) = snapshot[hover], appStore.items.contains(.folder(folder)) {
+                appStore.addAppToFolder(app, folder: folder)
+                destination = appStore.items.firstIndex(of: .folder(folder))
             }
-            
-            // 设置“落点淡入”的标记
-            lastDroppedItemID = dragging.id
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) {
-                lastDroppedItemID = nil
+            if let destination, case .folder(let folder) = appStore.items[destination] {
+                landing = FolderLanding(target: snapshot[hover], folder: folder, member: app)
+                // 收拢期间预绘制最终图标，交接时不需要先显示通用文件夹占位。
+                _ = folder.icon(of: currentIconSize)
             }
-            
-            if targetPage == sourcePage {
-                // 同页内移动：使用原有的页内排序逻辑
-                let pageStart = (boundedFinalIndex / config.itemsPerPage) * config.itemsPerPage
-                let pageEnd = min(pageStart + config.itemsPerPage, sourceItems.count)
-                var newItems = sourceItems
-                var pageSlice = Array(newItems[pageStart..<pageEnd])
-                let localFrom = sourceIndexInItems - pageStart
-                let localTo = max(0, min(boundedFinalIndex - pageStart, pageSlice.count - 1))
-                let moving = pageSlice.remove(at: localFrom)
-                pageSlice.insert(moving, at: localTo)
-                newItems.replaceSubrange(pageStart..<pageEnd, with: pageSlice)
-                withAnimation(LNAnimations.easeInOut) {
-                    appStore.items = newItems
-                }
-                appStore.triggerGridRefresh()
-                appStore.refreshFilteredItemsForImmediateUIConsistency()
-                appStore.saveAllOrder()
-            } else {
-                // 跨页拖拽：使用级联插入逻辑
-                appStore.moveItemAcrossPagesWithCascade(item: dragging, to: boundedFinalIndex, using: sourceItems)
+            if let destination { appStore.currentPage = pageOf(index: destination) }
+        } else if !appStore.isOptionFolderMode, let target, source != nil {
+            appStore.pruneEmptyFolders()
+            destination = appStore.moveItem(dragging, to: target)
+        }
+
+        let lastPage = max(0, appStore.items.count - 1) / config.itemsPerPage
+        appStore.currentPage = min(appStore.currentPage, lastPage)
+        let animation = landing == nil ? LNAnimations.drag(speed: appStore.dragAnimationSpeed)
+                                       : LNAnimations.absorb(speed: appStore.dragAnimationSpeed)
+        withAnimation(animation, completionCriteria: .removed) {
+            folderLanding = landing
+            setHover(.none)
+            if let destination {
+                let center = cellCenter(for: destination, in: containerSize, pageIndex: pageOf(index: destination),
+                                        columnWidth: columnWidth, appHeight: appHeight)
+                dropTravel = CGSize(width: center.x - dragPreviewPosition.x, height: center.y - dragPreviewPosition.y)
             }
-            
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            dragPreviewScale = 1.0
+        } completion: {
+            // 一次无动画事务交接浮层与目标图标，不依赖固定的延时。
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
                 draggingItem = nil
                 dragSourceItems = nil
-                pendingDropIndex = nil
-                dragOriginalIndex = nil
                 resetDragPagingState()
-                clearHoveringState()
                 isSettlingDrop = false
-                dragPreviewOpacity = 1.0
+                folderLanding = nil
+                dropTravel = .zero
+                rebuildPages()
+                let lastVisiblePage = max(0, filteredItems.count - 1) / config.itemsPerPage
+                appStore.currentPage = min(appStore.currentPage, lastVisiblePage)
                 clampSelection()
-                appStore.cleanupUnusedNewPage()
-                appStore.removeEmptyPages()
-                appStore.pruneEmptyFolders()
-                appStore.saveAllOrder()
-                if targetPage == sourcePage {
-                    appStore.compactItemsWithinPages()
-                }
-            }
-            
-        } else {
-            // 若过滤结果瞬时变化导致找不到拖拽项，仍做收尾，避免卡死状态
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                draggingItem = nil
-                dragSourceItems = nil
-                pendingDropIndex = nil
-                dragOriginalIndex = nil
-                resetDragPagingState()
-                clearHoveringState()
-                isSettlingDrop = false
-                dragPreviewOpacity = 1.0
-                clampSelection()
-                appStore.cleanupUnusedNewPage()
-                appStore.removeEmptyPages()
-                appStore.pruneEmptyFolders()
-                appStore.saveAllOrder()
             }
         }
+    }
+
+    private func draggedAppForFolderDrop(_ item: LaunchpadItem, source: Int?) -> AppInfo? {
+        if let source { return appStore.items[source].appInfoIfApp }
+        // 允许从搜索结果将成员移到另一个文件夹。若原顶层项已被移除，取消过期的拖动。
+        guard case .app(let app) = item, !appStore.searchText.isEmpty,
+              dragSourceItems?.contains(item) == false else { return nil }
+        for folder in appStore.folders {
+            if let member = folder.apps.first(where: { $0.id == app.id }) { return member }
+        }
+        return nil
     }
 
     private func resetDragPagingState() {
@@ -2012,183 +1701,48 @@ extension LaunchpadView {
     }
 
     // 统一的拖拽更新逻辑（普通拖拽与接力拖拽共用）
-    private func applyDragUpdate(at point: CGPoint,
-                                 containerSize: CGSize,
-                                 columnWidth: CGFloat,
-                                 appHeight: CGFloat,
-                                 iconSize: CGFloat) {
+    private func applyDragUpdate(at point: CGPoint) {
         // 性能优化：减少频繁的位置更新
         let distance = sqrt(pow(dragPreviewPosition.x - point.x, 2) + pow(dragPreviewPosition.y - point.y, 2))
         let edgeMargin: CGFloat = config.pageNavigation.edgeFlipMargin
-        let isNearEdge = point.x <= edgeMargin || point.x >= containerSize.width - edgeMargin
+        let isNearEdge = point.x <= edgeMargin || point.x >= currentContainerSize.width - edgeMargin
         if distance < 2.0 && !isNearEdge { return } // 边缘翻页时允许小位移持续更新
         
+        if flipPageIfNeeded(at: point, in: currentContainerSize) {
+            dragPreviewPosition = point
+            setHover(.none)
+            return
+        }
+        updateHover(at: point)
+    }
+
+    // 松手也按实际事件坐标判断，避免最后几像素被拖动更新的距离阈值过滤掉。
+    private func updateHover(at point: CGPoint) {
+        guard let draggingItem, let dragSourceItems, !isSettlingDrop else { return }
         dragPreviewPosition = point
-        
-        // 性能优化：使用节流机制减少计算频率
-        let now = Date()
-        if now.timeIntervalSince(Self.lastGeometryUpdate) < 0.016 { // 约60fps
+        let edge = config.pageNavigation.edgeFlipMargin
+        guard point.x > edge, point.x < currentContainerSize.width - edge,
+              let index = indexAt(point: point, in: currentContainerSize, pageIndex: appStore.currentPage,
+                                  columnWidth: currentColumnWidth, appHeight: currentAppHeight) else {
+            setHover(.none)
             return
         }
-        
-        // 异步更新几何缓存时间戳，避免在视图更新期间修改状态
-        DispatchQueue.main.async {
-            Self.lastGeometryUpdate = now
-        }
-        
-        if let hoveringIndex = indexAt(point: dragPreviewPosition,
-                                       in: containerSize,
-                                       pageIndex: appStore.currentPage,
-                                       columnWidth: columnWidth,
-                                       appHeight: appHeight),
-           currentItems.indices.contains(hoveringIndex) {
-            if appStore.isOptionFolderMode {
-                // 仅允许在中心区域触发文件夹创建/加入；不设置 pendingDropIndex 以禁止让位
-                let isCenter = isPointInCenterArea(point: dragPreviewPosition,
-                                                   targetIndex: hoveringIndex,
-                                                   containerSize: currentContainerSize,
-                                                   pageIndex: appStore.currentPage,
-                                                   columnWidth: currentColumnWidth,
-                                                   appHeight: currentAppHeight,
-                                                   iconSize: currentIconSize)
-                if isCenter {
-                    // 复用 hover 逻辑，但强制其不产生 pendingDropIndex
-                    handleHoveringLogic(hoveringIndex: hoveringIndex, columnWidth: columnWidth, appHeight: appHeight, iconSize: iconSize)
-                    pendingDropIndex = nil
-                } else {
-                    clearHoveringState()
-                }
-            } else {
-                handleHoveringLogic(hoveringIndex: hoveringIndex, columnWidth: columnWidth, appHeight: appHeight, iconSize: iconSize)
+        let center = cellCenter(for: index, in: currentContainerSize, pageIndex: appStore.currentPage,
+                                columnWidth: currentColumnWidth, appHeight: currentAppHeight)
+        let gap: Int?
+        if abs(point.x - center.x) >= currentColumnWidth / 2 {
+            let source = dragSourceItems.firstIndex(of: draggingItem).flatMap {
+                pageOf(index: $0) == appStore.currentPage ? $0 : nil
             }
+            gap = GeometryUtils.gapIndex(nearest: index, point: point, center: center,
+                                         columnWidth: currentColumnWidth, columns: config.columns,
+                                         count: dragSourceItems.count, source: source)
         } else {
-            clearHoveringState()
+            gap = nil
         }
-
-        if flipPageIfNeeded(at: point, in: containerSize) {
-            if appStore.isOptionFolderMode {
-                pendingDropIndex = nil
-            } else {
-                pendingDropIndex = predictedDropIndex(for: point, in: containerSize, columnWidth: columnWidth, appHeight: appHeight)
-            }
-        }
-    }
-    
-    private func handleHoveringLogic(hoveringIndex: Int, columnWidth: CGFloat, appHeight: CGFloat, iconSize: CGFloat) {
-        let hoveringItem = currentItems[hoveringIndex]
-        guard pageOf(index: hoveringIndex) == appStore.currentPage else {
-            clearHoveringState()
-            return
-        }
-
-        let isInCenterArea = isPointInCenterArea(
-            point: dragPreviewPosition,
-            targetIndex: hoveringIndex,
-            containerSize: currentContainerSize,
-            pageIndex: appStore.currentPage,
-            columnWidth: currentColumnWidth,
-            appHeight: currentAppHeight,
-            iconSize: currentIconSize
-        )
-
-        guard let dragging = draggingItem else { return }
-
-        switch hoveringItem {
-        case .app(let targetApp):
-            handleAppHover(dragging: dragging, targetApp: targetApp, hoveringIndex: hoveringIndex, isInCenterArea: isInCenterArea)
-        case .folder(_):
-            handleFolderHover(dragging: dragging, hoveringIndex: hoveringIndex, isInCenterArea: isInCenterArea)
-        case .empty:
-            appStore.isDragCreatingFolder = false
-            appStore.folderCreationTarget = nil
-            pendingDropIndex = hoveringIndex
-        }
-    }
-    
-    private func handleAppHover(dragging: LaunchpadItem, targetApp: AppInfo, hoveringIndex: Int, isInCenterArea: Bool) {
-        if dragging == .app(targetApp) {
-            // Hovering over ourselves due to reorder shifting the dragged item into this slot.
-            // Look up the ORIGINAL item at this grid position so folder creation still works.
-            let sourceItems = dragSourceItems ?? appStore.items
-            if sourceItems.indices.contains(hoveringIndex),
-               case .app(let originalApp) = sourceItems[hoveringIndex],
-               originalApp.id != targetApp.id {
-                handleAppToAppHover(hoveringIndex: hoveringIndex, isInCenterArea: isInCenterArea, targetApp: originalApp)
-            } else {
-                clearHoveringState()
-                pendingDropIndex = hoveringIndex
-            }
-        } else if case .app = dragging {
-            handleAppToAppHover(hoveringIndex: hoveringIndex, isInCenterArea: isInCenterArea, targetApp: targetApp)
-        } else {
-            clearHoveringState()
-            pendingDropIndex = hoveringIndex
-        }
-    }
-    
-    private func handleAppToAppHover(hoveringIndex: Int, isInCenterArea: Bool, targetApp: AppInfo) {
-        let now = Date()
-        let candidateChanged = folderHoverCandidateIndex != hoveringIndex || !isInCenterArea
-        
-        if candidateChanged {
-            folderHoverCandidateIndex = isInCenterArea ? hoveringIndex : nil
-            folderHoverBeganAt = isInCenterArea ? now : nil
-            appStore.isDragCreatingFolder = false
-            appStore.folderCreationTarget = nil
-        }
-        
-        if isInCenterArea {
-            appStore.isDragCreatingFolder = true
-            appStore.folderCreationTarget = targetApp
-            pendingDropIndex = nil
-        } else {
-            if !isInCenterArea || folderHoverCandidateIndex == nil {
-                appStore.isDragCreatingFolder = false
-                appStore.folderCreationTarget = nil
-                pendingDropIndex = hoveringIndex
-            } else {
-                pendingDropIndex = nil
-            }
-        }
-    }
-    
-    private func handleFolderHover(dragging: LaunchpadItem, hoveringIndex: Int, isInCenterArea: Bool) {
-        if case .app = dragging {
-            let now = Date()
-            let candidateChanged = folderHoverCandidateIndex != hoveringIndex || !isInCenterArea
-            
-            if candidateChanged {
-                folderHoverCandidateIndex = isInCenterArea ? hoveringIndex : nil
-                folderHoverBeganAt = isInCenterArea ? now : nil
-                appStore.isDragCreatingFolder = false
-                appStore.folderCreationTarget = nil
-            }
-            
-            if isInCenterArea {
-                appStore.isDragCreatingFolder = true
-                appStore.folderCreationTarget = nil
-                pendingDropIndex = nil
-            } else {
-                if !isInCenterArea || folderHoverCandidateIndex == nil {
-                    appStore.isDragCreatingFolder = false
-                    appStore.folderCreationTarget = nil
-                    pendingDropIndex = hoveringIndex
-                } else {
-                    pendingDropIndex = nil
-                }
-            }
-        } else {
-            clearHoveringState()
-            pendingDropIndex = hoveringIndex
-        }
-    }
-    
-    private func clearHoveringState() {
-        appStore.isDragCreatingFolder = false
-        appStore.folderCreationTarget = nil
-        pendingDropIndex = nil
-        folderHoverCandidateIndex = nil
-        folderHoverBeganAt = nil
+        setHover(dragHover.updated(dragging: draggingItem, in: dragSourceItems, at: index,
+                                   point: point, center: center, iconSize: currentIconSize,
+                                   folderOnly: appStore.isOptionFolderMode, gap: gap))
     }
 }
 
@@ -2200,9 +1754,9 @@ struct GridConfig {
         self.isFullscreen = isFullscreen
     }
     
-    var itemsPerPage: Int { 35 }
-    var columns: Int { 7 }
-    var rows: Int { 5 }
+    var itemsPerPage: Int { GridLayout.itemsPerPage }
+    var columns: Int { GridLayout.columns }
+    var rows: Int { GridLayout.rows }
     
     let maxBounce: CGFloat = 80
     let pageSpacing: CGFloat = 100
@@ -2217,7 +1771,6 @@ struct GridConfig {
     }
     
     let pageNavigation = PageNavigation()
-    let folderCreateDwell: TimeInterval = 0
     
     var horizontalPadding: CGFloat { isFullscreen ? 0.05 : 0 }
     var topPadding: CGFloat { isFullscreen ? 0.05 : 0 }
@@ -2236,74 +1789,44 @@ struct DragPreviewItem: View {
     let iconSize: CGFloat
     let labelWidth: CGFloat
     var scale: CGFloat = 1.2
-    
-    // 性能优化：使用计算属性避免状态修改
+    var showAppNameBelowIcon = true
+    var isOverFolder = false
+    var landing: FolderLanding?
+    var speed = 1.0
+
     private var displayIcon: NSImage {
-        switch item {
-        case .app(let app):
-            return app.icon
-        case .folder(let folder):
-            return folder.icon(of: iconSize)
-        case .empty:
-            return item.icon
-        }
+        if case .folder(let folder) = item { return folder.icon(of: iconSize) }
+        return item.icon
     }
 
     var body: some View {
-        switch item {
-        case .app(let app):
-            VStack(spacing: 6) {
+        let tile = landing.flatMap { FolderIconLayout(side: iconSize).frame(for: $0.memberIndex) }
+        let hiddenMember = landing != nil && tile == nil
+        let previewScale = isOverFolder ? 0.72 : scale
+        let finalScale = tile.map { $0.width / iconSize } ?? (hiddenMember ? 0.08 : previewScale)
+        let animation = landing == nil ? LNAnimations.drag(speed: speed) : LNAnimations.absorb(speed: speed)
+
+        // 浮层与真实按钮共用图标、文字间距。只缩放图标，中心不会因标签高度漂移。
+        VStack(spacing: 8) {
+            ZStack {
+                if item.isFolder { FolderPlate(side: iconSize) }
                 Image(nsImage: displayIcon)
                     .resizable()
                     .interpolation(.high)
                     .antialiased(true)
                     .frame(width: iconSize, height: iconSize)
-                Text(app.name)
-                    .font(.default)
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(width: labelWidth)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
             }
-            .scaleEffect(scale)
-            .animation(LNAnimations.easeInOut, value: scale)
-
-        case .folder(let folder):
-            VStack(spacing: 6) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: iconSize * 0.2)
-                        .foregroundStyle(Color.clear)
-                        .frame(width: iconSize * 0.8, height: iconSize * 0.8)
-                        .glassEffect(.clear, in: RoundedRectangle(cornerRadius: iconSize * 0.2))
-                        .shadow(radius: 4)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: iconSize * 0.2)
-                                .stroke(Color.foundary.opacity(0.5), lineWidth: 2)
-                        )
-                    Image(nsImage: folder.icon(of: iconSize))
-                        .resizable()
-                        .interpolation(.high)
-                        .antialiased(true)
-                        .frame(width: iconSize, height: iconSize)
-                }
-                
-                Text(folder.name)
-                    .font(.default)
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(width: labelWidth)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
+            .scaleEffect(finalScale)
+            .offset(x: tile.map { $0.midX - iconSize / 2 } ?? 0,
+                    y: tile.map { $0.midY - iconSize / 2 } ?? 0)
+            .opacity(hiddenMember ? 0 : 1)
+            if showAppNameBelowIcon {
+                TileTitle(name: landing?.folder.name ?? item.name, width: labelWidth)
+                    .opacity(isOverFolder || landing != nil ? 0 : 1)
             }
-            .scaleEffect(scale)
-            .animation(LNAnimations.easeInOut, value: scale)
-            
-        case .empty:
-            EmptyView()
         }
+        .padding(8)
+        .animation(animation, value: isOverFolder)
     }
 }
 
